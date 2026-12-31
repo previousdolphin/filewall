@@ -72,6 +72,13 @@ function Room({ wall }: { wall: Wall }) {
   useEffect(() => { document.title = wall.name ? `${wall.name} – FileWall` : "FileWall"; wall.arrive(); }, [wall]);
   useEffect(() => wall.store.on((e) => {
     if (e.type === "vanished") wall.say(`${e.ids.length.toLocaleString()} files from ${wall.parts.get(e.part)?.name ?? "the folder"} aren’t there any more. They were deleted, they aren’t shared with you now, or a drive is unplugged. They stay on your wall until you say so.`, "warn", { label: "Take them off", run: () => wall.store.confirmVanished?.(e.part) });
+    if (e.type === "apart") {
+      const some = (list: string[]) => (list.length > 1 ? `${list[0]} and ${(list.length - 1).toLocaleString()} more` : list[0]!), { names, lost, none, cloud } = e, many = names.length > 1;
+      const back = () => { wall.store.apart?.bringBack(e.part, e.ids).then((gone) => wall.say(gone.length ? `${some(gone)} ${gone.length > 1 ? "aren’t" : "isn’t"} in the cloud any more.` : `${some(names)} ${many ? "are" : "is"} back.`, gone.length ? "warn" : "calm"), (x) => wall.say(`That didn’t work: ${(x instanceof Error ? x.message : String(x)).replace(/\.$/, "")}.`, "warn", { label: "Try again", run: back })); };
+      if (lost.length) wall.say(`${some(lost)} ${lost.length > 1 ? "were" : "was"} deleted on this computer, and the cloud never got ${lost.length > 1 ? "their" : "its"} last changes. Look in the trash of this computer.`, "warn");
+      if (none.length) wall.say(`${some(none)} ${none.length > 1 ? "were" : "was"} deleted on this computer, and the cloud doesn’t have ${none.length > 1 ? "them" : "it"}. Look in the trash of this computer.`, "warn");
+      if (names.length) wall.say(`${some(names)} ${many ? "aren’t" : "isn’t"} on this computer any more. ${cloud === "sure" ? `The cloud keeps ${many ? "them" : "it"}.` : `The cloud had ${many ? "them" : "it"} when the two were last in step.`}`, "calm", cloud === "off" ? undefined : { label: many ? "Bring them back" : "Bring it back", run: back });
+    }
     if (e.type === "command") wall.command(e.name, add);
   }), [wall, add]);
   // Others have arranged this storage before. Only the person here knows whether one of them is theirs.

@@ -1,5 +1,5 @@
 import { type Answer, INDEX, type Left, lookUp, Stopped } from "../shared/find.ts";
-import type { Changes, Doc, Group, Lent, Meta, Version } from "../shared/types.ts";
+import type { Changes, Doc, Group, Holding, Lent, Meta, Version, Where } from "../shared/types.ts";
 import { isKey, shaped, toSpot } from "../shared/lattice.ts";
 import { named } from "../shared/merge.ts";
 import { dressed } from "../shared/things.ts";
@@ -11,7 +11,7 @@ import { worthKeeping } from "../shared/versions.ts";
 export type Cell = Record<string, unknown>;
 /** The little of SQLite that a wall needs. Cloudflare has it in this form, server.ts makes it from Node's. */
 export interface Sql { exec(query: string, ...given: unknown[]): { toArray(): Cell[]; [Symbol.iterator](): Iterator<Cell> } }
-export type CommitInput = { id: string; base: number; hash: string; size: number; by: string; meta: Omit<Meta, "id"> | null; /** What `claim` answered. */ claim?: number; /** The date the contents have where they come from. Older devices don't say, and then it is now. */ at?: number | undefined };
+export type CommitInput = { id: string; base: number; hash: string; size: number; by: string; meta: Omit<Meta, "id"> | null; /** What `claim` answered. */ claim?: number; /** The date the contents have where they come from. Older devices don't say, and then it is now. */ at?: number | undefined; /** It was deleted in here, and somebody wants it back. */ back?: boolean; /** The contents it had in here when whoever sends it last heard of it. */ was?: string | undefined };
 /** Without a document, this wall has never heard of it, although the other side thinks it has. */
 export type CommitResult = { ok: true; doc: Doc } | { ok: false; doc: Doc | null; /** The contents may have been cleared away since they were claimed, so they have to come once more. */ again?: true };
 
@@ -54,6 +54,9 @@ export class Room {
       CREATE TABLE IF NOT EXISTS loose (hash TEXT PRIMARY KEY, at INTEGER NOT NULL, going INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS walls (id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS storages (id TEXT PRIMARY KEY, v TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS holders (id TEXT PRIMARY KEY, name TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, sum TEXT NOT NULL, same TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS says (what TEXT NOT NULL, holder TEXT NOT NULL, PRIMARY KEY (what, holder)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS came (doc TEXT PRIMARY KEY, seq INTEGER NOT NULL, rev INTEGER NOT NULL) WITHOUT ROWID;
       ${INDEX}
     `);
     // Walls that were made before windows had shapes. Null means that nobody has said anything about it.
@@ -64,8 +67,12 @@ export class Room {
 
   // ── Rows ──────────────────────────────────────────────────────────────────
 
-  /** What is new since then. Somebody who asks for at most so many documents gets them in portions, each with the groups its documents hang in. */
-  changes(since: number, most = 0, epoch = ""): Changes {
+  /**
+   * What is new since then. Somebody who asks for at most so many documents gets them in portions, each with the groups its
+   * documents hang in. `old` is the name of a computer with version 0.3.0 or older. That one deletes whatever was deleted in
+   * here, so it isn't told. And it doesn't say what it deletes itself, so its copies don't count.
+   */
+  changes(since: number, most = 0, epoch = "", old = ""): Changes {
     // Somebody has heard more from this very cloud than ever happened in it. So an older copy of it was put back, and from now on it is another one: everybody compares everything again.
     if (epoch && since > this.seq() && epoch === this.fact("epoch")) this.renew();
     const docs = this.sql.exec("SELECT * FROM docs WHERE seq > ? ORDER BY seq LIMIT ?", since, most || -1).toArray(), name = this.fact("name") ?? "", more = most > 0 && docs.length === most;
@@ -73,7 +80,8 @@ export class Room {
     const groups = more
       ? this.sql.exec("SELECT * FROM groups WHERE seq > ? AND (seq <= ? OR id IN (SELECT grp FROM docs WHERE seq > ? AND seq <= ?)) ORDER BY seq", since, upto, since, upto)
       : this.sql.exec("SELECT * FROM groups WHERE seq > ? ORDER BY seq", since);
-    return { epoch: this.fact("epoch") ?? "", seq: upto, name, docs: docs.map(toDoc), groups: groups.toArray().map(toGroup), ...(more ? { more } : {}) };
+    if (old) for (const { id } of this.sql.exec("SELECT id FROM holders WHERE name = ?", old).toArray()) this.dismiss(String(id));
+    return { epoch: this.fact("epoch") ?? "", seq: upto, name, docs: docs.filter((d) => !old || !d.gone).map(toDoc), groups: groups.toArray().map(toGroup), ...(more ? { more } : {}) };
   }
 
   /** Accepts new contents only when they were made from the current version. */
@@ -88,21 +96,32 @@ export class Room {
       if (!m) { this.release(input.hash, at); return { ok: false, doc: null }; }
       const seq = this.next();
       this.sql.exec(
-        "INSERT INTO docs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)",
+        "INSERT INTO docs (id, path, grp, col, ord, n_rows, fit, folded, lt, hash, size, rev, who, at, gone, seq, shape) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)",
         input.id, m.path, m.grp, m.col, m.ord, m.rows, +m.fit, +m.min, this.stamp(m.lt), input.hash, input.size, 1, input.by, dated, seq, m.shape ?? null,
       );
+      this.arrived(input.id, seq, 1);
       this.keep(input, 1, at);
       this.ring(seq);
       return { ok: true, doc: this.doc(input.id)! };
     }
     if (now.hash === input.hash && !now.gone) { this.sql.exec("DELETE FROM loose WHERE hash = ?", input.hash); return { ok: true, doc: now }; }
-    if (now.rev !== input.base || now.gone) { this.release(input.hash, at); return { ok: false, doc: now }; }
+    // One that was deleted here comes back only if somebody asks for just that.
+    if (now.gone ? !input.back : now.rev !== input.base) { this.release(input.hash, at); return { ok: false, doc: now }; }
+    // It is wanted again by somebody who never saw its last version. That one comes back, and they compare. Unless it was cleared away in the meantime.
+    if (now.gone && (input.was ? input.was !== now.hash : input.base !== now.rev) && this.sql.exec("SELECT 1 FROM versions WHERE doc = ? AND hash = ?", input.id, now.hash).toArray().length) { const seq = this.next(); this.sql.exec("UPDATE docs SET gone = 0, seq = ? WHERE id = ?", seq, input.id); this.sql.exec("UPDATE groups SET gone = 0, lt = lt + 1, seq = ? WHERE id = ? AND gone = 1", seq, now.grp); this.arrived(input.id, seq, now.rev); this.release(input.hash, at); this.ring(seq); return { ok: false, doc: this.doc(input.id)! }; }
     const seq = this.next();
-    this.sql.exec("UPDATE docs SET hash = ?, size = ?, rev = rev + 1, who = ?, at = ?, seq = ? WHERE id = ?", input.hash, input.size, input.by, dated, seq, input.id);
+    this.sql.exec("UPDATE docs SET hash = ?, size = ?, rev = rev + 1, who = ?, at = ?, seq = ?, gone = 0 WHERE id = ?", input.hash, input.size, input.by, dated, seq, input.id);
+    this.arrived(input.id, seq, now.rev + 1);
+    if (now.gone) this.sql.exec("UPDATE groups SET gone = 0, lt = lt + 1, seq = ? WHERE id = ? AND gone = 1", seq, now.grp);
     this.keep(input, now.rev + 1, at);
     this.ring(seq);
+    // It may have got another name or place where it was kept.
+    if (now.gone && input.meta) this.meta([{ ...input.meta, id: input.id }], []);
     return { ok: true, doc: this.doc(input.id)! };
   }
+
+  /** When its contents came, as a number like `seq`. In a table of its own, so that an older version can still work with the others. Before version 0.3.1 nobody noted it, and then `seq` stands in. */
+  private arrived(id: string, seq: number, rev: number): void { this.sql.exec("INSERT OR REPLACE INTO came VALUES (?, ?, ?)", id, seq, rev); }
 
   /** Names and places. The most recent change to each row wins, but a new name isn't lost because somebody moved the window. */
   meta(docs: Meta[], groups: Group[]): number {
@@ -133,7 +152,7 @@ export class Room {
     return this.seq();
   }
 
-  /** The row stays, marked gone, so that every device hears about it. The file stays for a month. */
+  /** Only the copy that is in here goes. The row stays, marked gone, so that every computer hears about it and stops sending its own. The file stays for a month. */
   remove(id: string, base: number, by: string): CommitResult | null {
     const now = this.doc(id);
     if (!now) return null;
@@ -145,6 +164,54 @@ export class Room {
     this.ring(seq);
     return { ok: true, doc: this.doc(id)! };
   }
+
+  // ── Which computers have a copy ───────────────────────────────────────────
+
+  /** One of them says how far it has followed and what is different there. If that doesn't fit what it said before, it has to send the whole list. `other` means that somebody else speaks under its id. */
+  holds(h: Holding): { ok: boolean; other?: boolean } {
+    const id = String(h.id ?? "").slice(0, 64), sum = String(h.sum ?? "").slice(0, 80), seq = Math.min(this.seq(), Math.max(0, Math.floor(Number(h.seq)) || 0)), was = this.sql.exec("SELECT sum FROM holders WHERE id = ?", id).toArray()[0], list = (v: unknown) => (Array.isArray(v) ? v.map(String).filter((s) => (s[0] === "-" && isId(s.slice(1))) || (s[0] === "+" && isId(s.slice(1, -65)) && /^ [0-9a-f]{64}$/.test(s.slice(-65)))) : []);
+    if (!id || !sum) return { ok: true };
+    // It goes by another id now, and must not count twice.
+    const old = String(h.was ?? "").slice(0, 64);
+    if (old && old !== id) this.dismiss(old);
+    if (h.leaves) { this.dismiss(id); return { ok: true }; }
+    if (h.all) {
+      const have = new Set(this.sql.exec("SELECT what FROM says WHERE holder = ?", id).toArray().map((r) => String(r.what))), all = new Set(list(h.all));
+      for (const d of all) if (!have.has(d)) this.sql.exec("INSERT OR IGNORE INTO says VALUES (?, ?)", d, id);
+      for (const d of have) if (!all.has(d)) this.sql.exec("DELETE FROM says WHERE what = ? AND holder = ?", d, id);
+    } else if (String(was?.sum) !== (h.from ?? sum)) return { ok: false, ...(was ? { other: true } : {}) };
+    else {
+      for (const d of list(h.adds)) this.sql.exec("INSERT OR IGNORE INTO says VALUES (?, ?)", d, id);
+      for (const d of list(h.drops)) this.sql.exec("DELETE FROM says WHERE what = ? AND holder = ?", d, id);
+    }
+    this.sql.exec("INSERT INTO holders (id, name, seq, at, sum, same) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, seq = excluded.seq, at = excluded.at, sum = excluded.sum, same = excluded.same", id, String(h.name ?? "").slice(0, 80) || "A computer", seq, Date.now(), sum, JSON.stringify((Array.isArray(h.same) ? h.same : []).map(String).slice(0, 100)));
+    return { ok: true };
+  }
+  /** Its copies don't count any more, until it says again what it has. */
+  private dismiss(id: string): void { this.sql.exec("DELETE FROM holders WHERE id = ?", id); this.sql.exec("DELETE FROM says WHERE holder = ?", id); }
+  /** Where there are copies of these, in the state they are in here. */
+  where(ids: string[]): Where {
+    const holders = this.sql.exec("SELECT id, name, seq, at, same FROM holders ORDER BY at DESC LIMIT 100").toArray().map((h) => ({ id: String(h.id), name: String(h.name), seq: Number(h.seq), at: Number(h.at), same: JSON.parse(String(h.same)) as string[] })), docs: Where["docs"] = [];
+    // A folder that several computers share, through Dropbox for example, is one copy. What one of them deletes is about to go on the others.
+    const one = new Map(holders.map((h) => [h.id, new Set([h.id, ...h.same, ...holders.filter((o) => o.same.includes(h.id)).map((o) => o.id)])]));
+    for (const id of ids.slice(0, 1000)) {
+      const d = this.sql.exec("SELECT d.id, d.rev, d.hash, d.gone, d.seq, coalesce(c.seq, d.seq) AS came FROM docs d LEFT JOIN came c ON c.doc = d.id AND c.rev = d.rev WHERE d.id = ?", String(id)).toArray()[0];
+      if (!d) continue;
+      const row = { id: String(d.id), rev: Number(d.rev), hash: String(d.hash), gone: !!d.gone };
+      if (row.gone) {
+        // Only who says so has one. And of those that share a folder, everybody who has heard of it by now has to say it.
+        const said = this.sql.exec("SELECT what, holder FROM says WHERE what >= ? AND what < ?", `+${row.id} `, `+${row.id}!`).toArray().map((r): [string, string] => [String(r.holder), String(r.what).slice(-64)]);
+        const kept = said.filter(([id, hash]) => holders.some((h) => h.id === id && h.seq > 0) && holders.every((o) => !one.get(id)!.has(o.id) || o.seq < Number(d.seq) || said.some(([i, h]) => i === o.id && h === hash)));
+        docs.push({ ...row, on: kept.filter(([, h]) => h === row.hash).map(([id]) => id), kept });
+        continue;
+      }
+      const lacks = this.sql.exec("SELECT holder FROM says WHERE what = ?", `-${row.id}`).toArray().map((r) => String(r.holder));
+      docs.push({ ...row, on: holders.filter((h) => h.seq > 0 && h.seq >= Number(d.came) && !lacks.some((l) => one.get(h.id)!.has(l))).map((h) => h.id) });
+    }
+    return { docs, holders: holders.map(({ id, name, at }) => ({ id, name, at, same: [...one.get(id)!] })) };
+  }
+  /** One document, whether it is still here or not. */
+  one(id: string): Doc | null { return this.doc(id) ?? null; }
 
   versions(id: string): Version[] {
     // The list gets sparser the further back it goes, but it always reaches the first one.
@@ -257,7 +324,7 @@ export class Room {
   dropStorage(id: string): void { this.sql.exec("DELETE FROM storages WHERE id = ?", id); }
 
   /** Forgets who it is, so that every device compares everything with it again. For a wall that was put back from a backup. */
-  renew(): void { this.sql.exec("UPDATE facts SET v = ? WHERE k = 'epoch'", randomId()); }
+  renew(): void { this.sql.exec("UPDATE facts SET v = ? WHERE k = 'epoch'", randomId()); this.sql.exec("UPDATE holders SET seq = 0"); }
 
   // ── Doorbell ──────────────────────────────────────────────────────────────
 

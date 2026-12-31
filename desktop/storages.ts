@@ -6,7 +6,8 @@ import * as path from "node:path";
 import { type Disk, idOf } from "../shared/disk.ts";
 import { Hub, type HubEvent, type Part, type PartKind } from "../shared/hub.ts";
 import { plain } from "../shared/net.ts";
-import { message, Place } from "../shared/place.ts";
+import type { Apart, Lone, Others } from "../shared/copies.ts";
+import { message, Place, type Row } from "../shared/place.ts";
 import { type S3At, S3Disk } from "../shared/s3.ts";
 import { type DavAt, DavDisk } from "../shared/webdav.ts";
 import { LocalDisk } from "./disk.ts";
@@ -116,16 +117,46 @@ export class Storages {
   startSync(id: string, key?: string): void {
     const o = this.open.get(id);
     if (!o) return;
-    o.sync?.stop(); o.sync = null;
+    const before = o.sync?.stop(); o.sync = null;
     const c = this.o.cloud(o.place, o.at), k = key ?? c?.key ?? "", tell = (sync: SyncStatus) => this.o.tell({ type: "sync", part: id, sync: { ...sync, url: c?.url } });
     if (!c) { tell({ state: "off", pending: 0, at: 0 }); return; }
     // Until it is known which storage this is, the cloud would take it for another one.
     if (o.place.unsure) { tell({ state: "offline", pending: 0, at: 0, error: "What another device wrote down about this storage hasn't arrived here yet. Syncing starts as soon as it has." }); return; }
     if (!k) { tell({ state: "refused", pending: 0, at: 0, error: "The key for this cloud isn't saved on this computer any more. Stop syncing, then start again with the key." }); return; }
     o.sync = new Sync(o.place, c.url, k, (q) => o.keeper.skimOf(q));
-    o.sync.onStatus = tell;
-    void o.sync.start();
+    let apart = o.place.missed.length;
+    o.sync.onStatus = (s) => { tell(s); if (apart !== o.place.missed.length) { apart = o.place.missed.length; this.hub.tell(id); } };
+    // The one before has to be out of the way first, or both would write.
+    const s = o.sync;
+    void Promise.resolve(before).then(() => (o.sync === s && !this.closed ? s.start() : undefined));
   }
+  /** Syncing with a cloud ends for good. False if the cloud couldn't be told, and then it goes on counting the copies here for a while. */
+  async leave(id: string): Promise<boolean> { const o = this.open.get(id), s = o?.sync; if (!o || !s) return true; o.sync = null; return s.leave(); }
+
+  // ── One copy without the other ────────────────────────────────────────────
+
+  /** Before these are deleted: which of them are nowhere else. A storage without a cloud has a trash, and there nothing is asked. */
+  async others(ids: string[]): Promise<Others> {
+    const out: Others = { only: [], unsure: [], on: [] };
+    let asked = 0;
+    await Promise.all([...this.open.values()].map(async ({ place, sync, at }) => {
+      const mine = ids.filter((id) => place.docs.has(id));
+      if (!mine.length) return;
+      // There is a cloud, and its key can't be used right now.
+      if (!sync) { if (this.o.cloud(place, at)) for (const id of mine) { const d = place.docs.get(id)!; (d.alone || !d.cloud ? out.only : out.unsure).push(id); } return; }
+      const r = await sync.others(mine);
+      asked += mine.length; out.only.push(...r.only); out.unsure.push(...r.unsure);
+      for (const n of r.on.length ? r.on : ["the cloud"]) if (!out.on.includes(n)) out.on.push(n);
+    }));
+    if (asked !== ids.length || out.only.length || out.unsure.length) out.on = [];
+    return out;
+  }
+  /** What is only in the cloud, and what is only here, for every storage that has a cloud. */
+  apart(): Apart[] {
+    const lone = (d: Row): Lone => ({ id: d.id, path: d.path, size: d.size, at: d.apart ?? d.at }), newest = (a: Lone, b: Lone) => b.at - a.at;
+    return [...this.open].filter(([, o]) => o.sync).map(([part, { place }]) => ({ part, name: place.name, there: place.missed.map(lone).sort(newest), here: place.live().filter((d) => d.alone).map(lone).sort(newest) }));
+  }
+  syncOf(part: string): Sync { const s = this.open.get(part)?.sync; if (!s) throw new Error("This storage isn't synced with a cloud right now."); return s; }
 
   /** Takes a storage off the wall. Its files stay where they are, and so does what was remembered. */
   async remove(id: string): Promise<void> {
@@ -134,9 +165,10 @@ export class Storages {
     this.open.delete(id); this.hub.drop(id);
     this.wall.stores = this.wall.stores.filter((s) => s !== o.at);
     this.o.tell({ type: "parts" });
+    await o.sync?.leave();
     await this.shut(o);
   }
-  private async shut(o: Open): Promise<void> { o.sync?.stop(); o.skimmer?.stop(); this.lookers.close(o.keeper.file); await o.place.close().catch((e) => this.o.tell({ type: "notice", tone: "warn", text: `${o.at.name}: ${message(e)}` })); }
+  private async shut(o: Open): Promise<void> { await o.sync?.stop(); o.skimmer?.stop(); this.lookers.close(o.keeper.file); await o.place.close().catch((e) => this.o.tell({ type: "notice", tone: "warn", text: `${o.at.name}: ${message(e)}` })); }
   async close(): Promise<void> { this.closed = true; this.readers.stop(); this.lookers.stop(); await Promise.all([...this.open.values()].map((o) => this.shut(o))); this.open.clear(); }
 
   parts(): Part[] { return [...this.hub.parts(), ...[...this.missing].map(([at, why]): Part => ({ id: `shut:${at.where}`, name: at.name, kind: at.kind, where: at.where, count: 0, state: "shut", found: 0, read: [0, 0], why }))]; }

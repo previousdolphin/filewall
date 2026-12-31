@@ -19,14 +19,59 @@ export function SuggestionsPanel({ wall }: { wall: Wall }) {
     setBusy(false);
     wall.say(left ? `Done. ${left === 1 ? "One suggestion no longer fits" : `${left} suggestions no longer fit`} and ${left === 1 ? "stays" : "stay"} in the list.` : "Done. All of them are in.");
   };
-  if (!list.length) return late || <p>Nothing is waiting. When an agent wants to change a file and you don’t answer right away, you find it here. Nothing happens to the file until you accept.</p>;
+  if (!list.length) return <>{late || <p>Nothing is waiting. When an agent wants to change a file and you don’t answer right away, you find it here. Nothing happens to the file until you accept.</p>}<Answered wall={wall} /></>;
   return (
     <>
       <p>Nothing here has happened yet. The files change when you accept, and you can take that back.</p>
       {list.length > 1 && <div className="row"><button type="button" disabled={busy} onClick={() => void all()}>Accept everything that fits</button></div>}
       {list.map((l, i) => <Offer key={l.id} wall={wall} l={l} first={i < 6} />)}
       {late}
+      <Answered wall={wall} />
     </>
+  );
+}
+
+/** What was suggested before, with the answer it got. A suggestion that was turned down stays in here, with what it would have changed. */
+function useAnswered(wall: Wall, doc?: string): Listed[] {
+  const desk = wall.store.kind === "desktop" ? (wall.store as DesktopStore).bridge : null, [list, setList] = useState<Listed[]>([]);
+  useEffect(() => { let on = true; desk?.call("answeredSuggestions", doc).then((v) => { if (on) setList(v as Listed[]); }, () => {}); return () => { on = false; }; }, [desk, doc, wall.suggested]);
+  return list;
+}
+function Answered({ wall }: { wall: Wall }) {
+  const list = useAnswered(wall), [most, setMost] = useState(0);
+  if (!list.length) return null;
+  return (
+    <section className="answered" aria-label="Answered before">
+      <h3>Answered before</h3>
+      {!most ? <button type="button" className="link" onClick={() => setMost(20)}>Show {list.length === 1 ? "it" : `all ${list.length.toLocaleString()}`}</button> : <Past wall={wall} list={list.slice(0, most)} />}
+      {most > 0 && list.length > most && <button type="button" className="link" onClick={() => setMost(most + 50)}>Show older ones</button>}
+    </section>
+  );
+}
+/** The same for one document, under its earlier versions. */
+export function AnsweredFor({ wall, id }: { wall: Wall; id: string }) {
+  const list = useAnswered(wall, id);
+  return list.length ? <section className="answered" aria-label="Suggestions for this document"><h3>Suggestions</h3><Past wall={wall} list={list.slice(0, 50)} /></section> : null;
+}
+/** What became of it. A suggestion can have several parts, and something that was accepted can have been taken back since. */
+const answerOf = ({ yes, no, undone }: Listed) => {
+  const all = yes + no + undone, was = yes + undone;
+  if (!was) return "Turned down";
+  if (!undone) return no ? `${yes} of ${all} accepted` : "Accepted";
+  return `${no ? `${was} of ${all} accepted` : "Accepted"}, then ${yes ? `${undone} ` : ""}taken back`;
+};
+const partOf = (o: Shown) => (o.state === "no" ? ", turned down" : o.state === "undone" ? ", accepted and then taken back" : o.state === "yes" ? ", accepted" : "");
+function Past({ wall, list }: { wall: Wall; list: Listed[] }) { return <ul className="past">{list.map((l) => <Settled key={l.id} wall={wall} l={l} />)}</ul>; }
+function Settled({ wall, l }: { wall: Wall; l: Listed }) {
+  const [w, setW] = useState<Whole | null>(null), [open, setOpen] = useState(false);
+  useEffect(() => { if (open && !w) (wall.store as DesktopStore).bridge.call("suggestion", l.id).then((v) => setW(v as Whole), (e) => { setOpen(false); wall.say(wrong(e), "warn"); }); }, [open, w, wall, l.id]);
+  return (
+    <li>
+      <b>{upper(l.say)}</b>
+      <p className="by">From {l.by}, {low(ago(l.at))}. <span className={l.no && !l.yes && !l.undone ? "no" : ""}>{answerOf(l)}</span>{l.last ? ` ${low(ago(l.last.at))}${l.last.device ? ` on ${l.last.device}` : ""}` : ""}.</p>
+      <button type="button" className="link" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "Hide it" : "Show what was suggested"}</button>
+      {open && w?.ops.map((o) => <div key={o.n}>{w.ops.length > 1 && <b>{o.title}{+!!l.yes + +!!l.no + +!!l.undone > 1 ? partOf(o) : ""}</b>}<pre className="diff" tabIndex={0}>{o.lines.slice(0, 300).map((s, i) => <span key={i} className={s.startsWith("+ ") ? "in" : s.startsWith("- ") ? "out" : ""}>{s}</span>)}</pre></div>)}
+    </li>
   );
 }
 

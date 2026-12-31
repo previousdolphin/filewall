@@ -124,14 +124,14 @@ test("two files that are given one name on two computers get one name each, and 
   }
 });
 
-test("a delete travels to the trash, but never beats an edit", async () => {
+test("a delete stays on the computer it was made on, and an edit from elsewhere doesn't bring the file back", async () => {
   const t = await pair({ "One.txt": "first", "Two.txt": "second", "Three.txt": "third" });
   await t.a.remove([byPath(t.a, "One.txt").id, byPath(t.a, "Two.txt").id]);
   await fs.writeFile(path.join(t.dirB, "Two.txt"), "second, worked on");
   await t.b.scan(); await t.sa.go(); await t.sb.go(); await t.settle();
-  assert.deepEqual(await t.names(t.dirB), ["Three.txt", "Two.txt"]); assert.deepEqual(await t.names(t.dirA), ["Three.txt", "Two.txt"]);
-  assert.equal(await fs.readFile(path.join(t.dirA, "Two.txt"), "utf8"), "second, worked on");
-  assert.equal((await fs.readdir(path.join(t.dirB, ".wall/trash"))).length, 1, "the deleted file is recoverable");
+  assert.deepEqual(await t.names(t.dirB), ["One.txt", "Three.txt", "Two.txt"]); assert.deepEqual(await t.names(t.dirA), ["Three.txt"]);
+  assert.equal((await fs.readdir(path.join(t.dirA, ".wall/trash"))).length, 2, "the deleted files are recoverable");
+  assert.deepEqual(await t.sa.bring([...t.a.apart.keys()]), []); assert.deepEqual(await t.names(t.dirA), ["One.txt", "Three.txt", "Two.txt"]); assert.equal(await fs.readFile(path.join(t.dirA, "Two.txt"), "utf8"), "second, worked on");
   await t.stop();
 });
 
@@ -194,6 +194,6 @@ test("what has been read here can be found in the cloud by someone who has none 
   // A change goes up first. Until someone has read it, nobody claims to know what is in it.
   await fs.writeFile(path.join(dir, "Fish.txt"), "Now with a cormorant."); await p.scan(); await s.go(); assert.deepEqual(await ask("GET", "/skims"), [fish.id]);
   await read(); s.learned([fish.id]); await s.go(); assert.equal((await said("cormorant")).length, 2); assert.deepEqual(await said("herring"), []);
-  await fs.rm(path.join(dir, "Birds.md")); await p.scan(); for (const d of p.live()) if (d.lost) d.lost -= 10_000; await p.scan(); await s.go(); assert.deepEqual(await said("another"), [], "what is deleted can't be found any more");
+  await fs.rm(path.join(dir, "Birds.md")); await p.scan(); for (const d of p.live()) if (d.lost) d.lost -= 10_000; await p.scan(); await s.go(); assert.deepEqual((await said("another")).map((d) => d.id), [birds.id], "deleted here, and still in the cloud"); assert.deepEqual(await s.deleteThere([birds.id], true), []); assert.deepEqual((await said("another")).map((d) => d.id), [], "what is deleted there can't be found there any more");
   s.stop(); await p.close();
 });

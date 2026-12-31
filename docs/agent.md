@@ -99,6 +99,15 @@ A change to a file can also wait. Choose **Later**, or leave the box alone for 2
 
 Suggestions are still there after a restart, and in a shared folder the others see them too, in their desktop app. If the passage has changed since, FileWall says so and leaves the file alone.
 
+### Look up what you answered
+
+A no to a change in a file is written down as well, with what the agent wanted to change, on which day and on which computer you answered. Nothing of that is ever cleared away.
+
+- For everything: choose **View**, then **Suggestions…** in the menu of the app, and click **Show** under **Answered before**.
+- For one document: right-click it and choose **Earlier versions**. Its suggestions are under the versions.
+
+An agent can look this up too, so it can see that you have already said no to something. In a shared folder, whoever can open the folder can read it.
+
 Groups, shapes, backdrops, views and undoing can't wait in the list. If you don't answer within 110 seconds, the box goes away and the agent has to ask again.
 
 <!-- picture: agent-d | The panel Suggestions beside a lease. The sentence about the rent is there twice, the old one in red and the new one in green, with the buttons Accept and Turn down below -->

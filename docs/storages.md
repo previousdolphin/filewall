@@ -101,18 +101,30 @@ A second copy exists only if you turn on [your own cloud](server.md). It takes i
 
 | What happens | What FileWall does |
 | --- | --- |
-| You delete a file on the computer | Deletes it in the cloud too |
-| More than 20 files, or a whole folder on a disk or server, are suddenly gone | Keeps them until you click **Take them off** |
-| You delete a file on the phone | Moves it to the trash of the computer, or to `.wall/trash` on a bucket or server |
+| You change a file in one place | Changes it in the other too, and keeps the version before |
 | A file changed in both places | Keeps [both versions](write.md#sort-out-a-file-that-changed-in-two-places), side by side |
-| It was deleted in one place and changed in the other | Keeps the changed one |
+| You delete a file on a computer | Deletes only that computer's copy. The cloud and your other computers keep theirs |
+| You delete a file in the web app | Deletes only the cloud's copy. Your computers keep theirs, and don't send it up again by themselves. For that they need version 0.3.1 |
+| You delete the last copy | Stops first. It says that the file is nowhere else, and deletes it only after a second click |
+| More than 20 files, or a whole folder on a disk or server, are suddenly gone | Keeps their windows until you click **Take them off** |
+
+To know what the last copy is, your cloud notes for each computer which files it has. A computer that hasn't been in touch for 30 days doesn't count, and neither does one on which you stopped syncing, if the cloud could be told. The app says so if it couldn't. A computer that still has version 0.3.0 isn't counted either. If the cloud can't be reached, FileWall says that it can't be sure.
+
+### See what is in only one place
+
+Click **Synced** in the bar to open **Cloud**. Two lists appear there when there is something to show:
+
+- **Not on this computer:** what you deleted here. The cloud still has it. **Bring back** gets the file as it is in the cloud now, under the name and in the folder it has there. **Delete in the cloud too** deletes the other copy as well.
+- **Not in the cloud:** what was deleted in the web app. This computer still has it. **Copy to the cloud** sends it up again.
+
+If you put a file back from the trash yourself, under the same name in the same folder, it is the same document again, unless it was renamed or deleted elsewhere in the meantime. Then it is a new one, and goes to your cloud and your other computers.
 
 ## Take a storage off the wall
 
 1. Click the name of the wall and choose **Storage on this wall**.
 2. Under the storage, click **Take off**, then **Take it off this wall**.
 
-The files stay where they are, and so does a copy in your own cloud. If you add the storage again later, its documents hang the way you left them. The words FileWall has read stay on your computer too, in its [settings folder](install.md#find-the-settings-and-the-cache).
+The files stay where they are, and so does a copy in your own cloud. If some of them are only in the cloud, FileWall says how many before you confirm. If you add the storage again later, its documents hang the way you left them. The words FileWall has read stay on your computer too, in its [settings folder](install.md#find-the-settings-and-the-cache).
 
 ## If something goes wrong
 

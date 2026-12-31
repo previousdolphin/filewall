@@ -93,6 +93,22 @@ export interface Changes {
   more?: boolean;
 }
 
+/** Which copies there are of some documents, as far as the cloud knows. */
+export interface Where {
+  /** Those the cloud has heard of. `gone` if its own copy was deleted. `on` are the holders that have the contents it has now, or had last. `kept` says for one that is gone who still has what. */
+  docs: { id: string; rev: number; hash: string; gone: boolean; on: string[]; kept?: [holder: string, hash: string][] }[];
+  holders: Holder[];
+}
+/** A computer that keeps the whole wall, and when the cloud last heard from it. */
+export interface Holder { id: string; name: string; at: number; /** It and those that look at the same folder. All of them together have one copy. */ same?: string[] }
+/**
+ * What a computer says about its copies: it has followed everything up to `seq`, and has all of it as it is in the cloud,
+ * except for what is on its list. `-id` is a document it doesn't have, or not like that. `+id hash` is one that was deleted
+ * in the cloud and is still here, with these contents. Nobody is thought to have such a one without having said so.
+ * `sum` stands for the whole list. What changed in it since `from` comes along, or all of it.
+ */
+export interface Holding { id: string; name: string; seq: number; sum: string; /** The id it went by before. */ was?: string; /** Computers that look at the same folder. */ same?: string[]; /** It doesn't follow any more, so its copies don't count. */ leaves?: boolean; from?: string; adds?: string[]; drops?: string[]; all?: string[] }
+
 /** What was read from a document, on its way to the cloud. */
 export interface Lent { id: string; hash: string; pages: number; look: string; text: string }
 

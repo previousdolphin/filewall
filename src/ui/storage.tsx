@@ -101,10 +101,11 @@ export function StoragePanel({ wall }: { wall: Wall }) {
             <p className={`state ${p.state === "looking" ? "busy" : p.state === "away" || p.state === "shut" ? "offline" : "ok"}`}><i />{stateOf(p)}</p>
             {!!p.blind?.length && <p className="fine">{closed(p.blind)}</p>}
             {p.shutOut && <p className="fine">You can look at this storage but not add anything to it, so the way it hangs is only remembered on this computer.{/Google ?Drive/i.test(p.where) ? " Google Drive lets contributors of a shared drive only read on a computer, even if they can add files in the browser." : ""}</p>}
+            {!!p.apart && <button type="button" className="link" onClick={() => { wall.panel = { kind: "sync" }; wall.bump(); }}>{count(p.apart, "file")} in the cloud and not here</button>}
             {!!p.people?.length && <button type="button" className="link" onClick={() => { wall.panel = { kind: "people", part: p.id }; wall.bump(); }}>Others have arranged this. Is one of them you?</button>}
             {!!google.get(p.id) && <p className="fine">{count(google.get(p.id)!, "Google document")} in here {google.get(p.id) === 1 ? "is" : "are"} only a link, because Google keeps the text itself. To have the pages on the wall, open Google Drive in the browser, download the folder, and add what you get. Google turns everything into Word, Excel and PowerPoint files on the way.</p>}
             {desk?.drop && (sure === p.id
-              ? <div className="row"><button type="button" onClick={() => { setSure(""); void desk.drop?.(p.id); }}>Take it off this wall</button><button type="button" onClick={() => setSure("")}>Keep it</button></div>
+              ? <>{!!p.apart && <p className="fine">{count(p.apart, "file")} in its cloud {p.apart === 1 ? "isn’t" : "aren’t"} on this computer. {p.apart === 1 ? "It stays" : "They stay"} there.</p>}<div className="row"><button type="button" onClick={() => { setSure(""); void desk.drop?.(p.id); }}>Take it off this wall</button><button type="button" onClick={() => setSure("")}>Keep it</button></div></>
               : <p className="links">{desk.show && p.kind === "folder" && p.state !== "shut" && <button type="button" className="link" onClick={() => desk.show!(p.id)}>Show the folder</button>}<button type="button" className="link" onClick={() => setSure(p.id)}>Take off</button></p>)}
           </li>
         ))}

@@ -90,9 +90,9 @@ Select it and press `Delete`, or choose **Move to the trash** in the right-click
 | --- | --- |
 | A folder on your computer | The trash of your computer |
 | A bucket, a server, an rclone storage, a folder opened in the browser, or a drive without a trash | `.wall/trash` in the same folder. Move the file out and remove the number in front of its name |
-| Your own cloud, deleted in the web app | The message that appears: click **Put back** before you close it. Later, look in the trash of a computer that syncs with this cloud |
+| Your own cloud, deleted in the web app | The message that appears: click **Put back** before you close it. Later, take it from a computer that syncs with this cloud: it still has its copy. If FileWall said before that this was the last copy, the message is the only way back |
 
-FileWall never empties `.wall/trash`. In a shared view there is **Take out** instead, and the file stays.
+If the folder is [in your own cloud as well](storages.md#know-which-copy-counts), this deletes only the copy you are looking at. The other one stays, and before the last one goes, FileWall asks. FileWall never empties `.wall/trash`. In a shared view there is **Take out** instead, and the file stays.
 
 ## If something goes wrong
 

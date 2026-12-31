@@ -6,17 +6,17 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Asks again when the line drops, also in the middle of an answer, or when the server is overloaded. Anything else is
  *  an answer. A long one may take as long as it needs, as long as something keeps coming. */
-export async function ask(make: () => Promise<[string, RequestInit]> | [string, RequestInit], o: { wait?: number; tries?: number; /** It changes nothing, so it can be asked twice. */ safe?: boolean } = {}): Promise<Response> {
+export async function ask(make: () => Promise<[string, RequestInit]> | [string, RequestInit], o: { wait?: number; tries?: number; /** It changes nothing, so it can be asked twice. */ safe?: boolean; /** Ends it at once. */ stop?: AbortSignal } = {}): Promise<Response> {
   for (let n = 1; ; n++) {
     const line = new AbortController(), last = n >= (o.tries ?? 4);
     let timer: ReturnType<typeof setTimeout> | null = null;
     const wait = (ms: number) => { if (timer) clearTimeout(timer); timer = setTimeout(() => line.abort(new DOMException("The server took too long.", "TimeoutError")), ms); };
     try {
       wait(o.wait ?? 60_000);
-      const [url, init] = await make(), r = await fetch(url, { ...init, signal: line.signal }), parts: Uint8Array[] = [];
+      const [url, init] = await make(), r = await fetch(url, { ...init, signal: o.stop ? AbortSignal.any([line.signal, o.stop]) : line.signal }), parts: Uint8Array[] = [];
       try { if (r.body) for (const reader = r.body.getReader(); ; ) { wait(60_000); const { done, value } = await reader.read(); if (done) break; parts.push(value); } } catch (e) { if (o.safe ?? /^(GET|HEAD|PROPFIND)$/.test(init.method ?? "GET")) throw e; }
       if (last || ![429, 500, 502, 503, 504].includes(r.status)) return new Response([204, 205, 304].includes(r.status) ? null : new Blob(parts as ConstructorParameters<typeof Blob>[0]), { status: r.status, statusText: r.statusText, headers: r.headers });
-    } catch (e) { if (last) throw new Error(plain(e)); }
+    } catch (e) { if (last || o.stop?.aborted) throw new Error(plain(e)); }
     finally { if (timer) clearTimeout(timer); }
     await sleep(300 * 2 ** n + Math.random() * 200);
   }

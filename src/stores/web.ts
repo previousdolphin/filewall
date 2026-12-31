@@ -3,9 +3,10 @@ import { arrange, justBelow, Lattice, roomFor, ROWS_PER_PAGE, shaped } from "../
 import { randomId as newId, sha256 } from "../../shared/disk.ts";
 import { cleanPath, copyPath, dirOf, freePath } from "../../shared/paths.ts";
 import { skims } from "../../shared/skim.ts";
-import type { Changes, Doc, Group, GroupPatch, Lent, Meta, MetaPatch, Place, Version } from "../../shared/types.ts";
+import { copiesIn } from "../../shared/copies.ts";
+import type { Changes, Doc, Group, GroupPatch, Lent, Meta, MetaPatch, Place, Version, Where } from "../../shared/types.ts";
 import { Reading } from "./reading.ts";
-import type { Answer, Left, Look, Part, Store, StoreEvent, SyncState, WallInfo, Written } from "./store.ts";
+import type { Answer, Left, Look, Others, Part, Store, StoreEvent, SyncState, WallInfo, Written } from "./store.ts";
 
 export class SignInNeeded extends Error {}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -200,9 +201,23 @@ export class WebStore implements Store {
     }
   }
 
-  /** Their contents are still in the cloud, but nothing lists them. They come back as new documents. */
+  /** The computers that keep this wall as well. Nobody has to be asked if one of them has it. */
+  async others(ids: string[]): Promise<Others> {
+    const w: Where = { docs: [], holders: [] };
+    try {
+      for (let i = 0; i < ids.length; i += 1000) { const r = await this.call("POST", "/where", { json: { ids: ids.slice(i, i + 1000) } }), one = (await r.json()) as Where; w.docs.push(...one.docs); w.holders = one.holders; }
+    } catch (e) { if (e instanceof SignInNeeded) throw e; return { only: [], unsure: ids, on: [] }; }
+    const of = copiesIn(w), at = ids.map((id) => of(id));
+    return { only: ids.filter((_, i) => !at[i]!.length), unsure: [], on: (at[0] ?? []).filter((n) => at.every((q) => q.includes(n))) };
+  }
+
+  /** Their contents are still in the cloud. Each is the same document again, also for the computers that kept it. */
   async putBack(docs: Doc[]): Promise<void> {
-    for (const d of docs) await this.create(d.path, await this.file(d.hash), this.groups.has(d.grp) ? { grp: d.grp, col: d.col, ord: d.ord, rows: d.rows, fit: d.fit, min: d.min, ...shaped(d) } : null, undefined, d.at);
+    for (const d of docs) {
+      const bytes = await this.file(d.hash), r = await this.call("PUT", `/docs/${d.id}?base=${d.rev}&hash=${d.hash}&at=${Math.floor(d.at)}&back=1`, { body: bytes, ok: [409, 410] }), row = r.ok ? ((await r.json()) as Doc) : null;
+      if (row && !row.gone) { this.take([row], []); this.learn(row.id, row.path, bytes, d.hash); void this.pull(); continue; }
+      await this.create(d.path, await this.file(d.hash), this.groups.has(d.grp) ? { grp: d.grp, col: d.col, ord: d.ord, rows: d.rows, fit: d.fit, min: d.min, ...shaped(d) } : null, undefined, d.at);
+    }
   }
 
   async versions(id: string): Promise<Version[]> { return (await (await this.call("GET", `/docs/${id}/versions`)).json()) as Version[]; }

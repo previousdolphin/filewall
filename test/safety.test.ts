@@ -331,10 +331,10 @@ test("14. when only the capitals of a name change, the file is never gone in bet
 
 // ── Deleting ────────────────────────────────────────────────────────────────
 
-test("15. a file that was edited here a moment ago survives being deleted elsewhere", async () => {
+test("15. what is deleted in the cloud stays on this computer, edited or not", async () => {
   const c = await cloud(), dir = await folder("deleted"); await put(dir, { "One.txt": "first", "Two.txt": "second" }); const { p, s, said, stop } = await synced(c, dir), one = row(p, "One.txt"), two = row(p, "Two.txt");
   await put(dir, { "One.txt": "edited here, and nobody has looked yet" }); c.room.remove(one.id, 1, "Phone"); c.room.remove(two.id, 1, "Phone"); await s.go();
-  assert.ok(await there(dir, "One.txt")); assert.equal(await text(dir, "One.txt"), "edited here, and nobody has looked yet"); assert.equal(await there(dir, "Two.txt"), false); assert.match(said.join(" "), /One\.txt was deleted on another device/); await stop();
+  assert.ok(await there(dir, "One.txt")); assert.equal(await text(dir, "One.txt"), "edited here, and nobody has looked yet"); assert.equal(await text(dir, "Two.txt"), "second"); assert.match(said.join(" "), /and 1 more were deleted in the cloud/); await s.go(); assert.equal(c.docs().filter((d) => !d.gone).length, 0, "and nobody sends it up again"); await stop();
 });
 /** The web app, as far as it is needed without a window. */
 async function browser(c: Cloud, job: (store: InstanceType<M["web"]["WebStore"]>, has: (id: string) => Doc | undefined) => Promise<void>): Promise<void> {
@@ -529,7 +529,7 @@ test("what is remembered is put aside only if it is broken, not because it can't
   // Somebody else's text in the middle of it, which shows only when everything is read.
   const h = await fs.open(file, "r+"), { size } = await h.stat(); for (let at = 4096 * 3; at < size; at += 4096) await h.write(Buffer.alloc(4096, 0x5a), 0, 4096, at); await h.close();
   const keeper = new SqliteKeeper(file); p = await open(dir, { keeper }); assert.equal(p.live().length, 400); assert.match(keeper.damaged, /damaged/); assert.equal(await asides(), 1); await p.close(); p = await open(dir, { keeper: new SqliteKeeper(file) }); assert.equal(p.live().length, 400);
-  await fs.writeFile(path.join(tmp, "dbs", "none.db"), "this is no database, whatever it is called ".repeat(60)); assert.match(new SqliteKeeper(path.join(tmp, "dbs", "none.db")).damaged, /damaged/);
+  await fs.writeFile(path.join(tmp, "dbs", "none.db"), "this is no database, whatever it is called ".repeat(60)); const none = new SqliteKeeper(path.join(tmp, "dbs", "none.db")); opened.push(none); assert.match(none.damaged, /damaged/);
 });
 test("settings survive a broken file, and one that can't be read isn't taken for a first start", { skip }, async () => {
   const { keepFile, readKept } = await get("own"), dir = await folder("own"), file = path.join(dir, "in/settings.json"); assert.equal(readKept(file), null);

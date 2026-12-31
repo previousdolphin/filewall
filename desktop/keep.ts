@@ -12,6 +12,8 @@ const TABLES = `
   CREATE TABLE IF NOT EXISTS facts (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS docs (id TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS groups (id TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
+  -- Files that are only in the cloud. A version from before 0.3.1 would take them for files that somebody has just deleted here, and pass that on.
+  CREATE TABLE IF NOT EXISTS apart (id TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
   ${INDEX}`;
 
 /** Whether it is the database itself that is broken. A full disk, a file that is in use or one that may not be opened passes. */
@@ -42,16 +44,16 @@ export class SqliteKeeper implements Keeper {
   private together(fn: () => void): void { this.db.exec("BEGIN"); try { fn(); this.db.exec("COMMIT"); } catch (e) { this.db.exec("ROLLBACK"); throw e; } }
 
   load(): Promise<{ facts: Facts; docs: Row[]; groups: GroupRow[] } | null> {
-    const all = () => { const facts = this.all<Facts>("SELECT v FROM facts WHERE k = 'place'")[0]; return facts ? { facts, docs: this.all<Row>("SELECT v FROM docs"), groups: this.all<GroupRow>("SELECT v FROM groups") } : null; };
+    const all = () => { const facts = this.all<Facts>("SELECT v FROM facts WHERE k = 'place'")[0]; return facts ? { facts, docs: [...this.all<Row>("SELECT v FROM docs"), ...this.all<Row>("SELECT v FROM apart")], groups: this.all<GroupRow>("SELECT v FROM groups") } : null; };
     // Some damage shows only once everything is read.
     try { return Promise.resolve(all()); } catch (e) { if (!broken(e)) return Promise.reject(e as Error); this.say.clear(); this.db.close(); this.db = this.anew(); return Promise.resolve(null); }
   }
   save({ facts, docs, gone, groups }: { facts?: Facts; docs: Row[]; gone: string[]; groups: GroupRow[] }): void {
     this.together(() => {
       if (facts) this.q("INSERT OR REPLACE INTO facts VALUES ('place', ?)").run(JSON.stringify(facts));
-      for (const d of docs) this.q("INSERT OR REPLACE INTO docs VALUES (?, ?)").run(d.id, JSON.stringify(d));
+      for (const id of gone) { this.q("DELETE FROM docs WHERE id = ?").run(id); this.q("DELETE FROM apart WHERE id = ?").run(id); this.unskim(id); }
+      for (const d of docs) { const [to, from] = d.apart ? ["apart", "docs"] : ["docs", "apart"]; this.q(`INSERT OR REPLACE INTO ${to} VALUES (?, ?)`).run(d.id, JSON.stringify(d)); this.q(`DELETE FROM ${from} WHERE id = ?`).run(d.id); if (d.apart) this.unskim(d.id); }
       for (const g of groups) this.q("INSERT OR REPLACE INTO groups VALUES (?, ?)").run(g.id, JSON.stringify(g));
-      for (const id of gone) { this.q("DELETE FROM docs WHERE id = ?").run(id); this.unskim(id); }
     });
   }
   close(): void { this.db.close(); }

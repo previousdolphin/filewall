@@ -4,7 +4,7 @@ Put a folder on a wall, move around in it, open a document and find your way bac
 
 ## Open a folder
 
-FileWall writes into real files. **Start with a copy of a folder, not the original.** Some folder you know well is best, such as last year's invoices.
+FileWall works on your real files, so there is nothing to import, and it keeps the version before every save. It is still new, so **try it on a copy of a folder first.** Some folder you know well is best, such as last year's invoices.
 
 1. In the Finder or Explorer, copy the folder and paste it, for example on the desktop.
 2. Open FileWall. The first screen lists the cloud drives, folders and drives it found on your computer.

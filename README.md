@@ -6,7 +6,7 @@ FileWall opens your folders, cloud drives and servers as one wall you can zoom. 
 formatting. You can search every page at once, write in the real files, and hang things the way you think about them.
 The files stay where they are, and there is no import.
 
-This is an early version that writes into real files, so start with a copy of a folder.
+It keeps the version before every save. It is still new, though, so try it on a copy of a folder first.
 
 ## Install
 
@@ -45,6 +45,7 @@ For Windows, take the zip from the [releases](https://github.com/previousdolphin
 - Every save in FileWall keeps the version before it. What another program saves over a file in a folder isn't kept.
 - If a file changes in two places at once, both versions stay on the wall, side by side.
 - Removing a document moves its file to the trash of your computer, or into the hidden folder `.wall/trash` where there is no such trash.
+- If a folder is in your own cloud as well, each copy is deleted by itself, and FileWall warns before the last one goes.
 - Files that could be programs are shown, and you are asked before one in a folder is opened. From a bucket or a server, the desktop app doesn't open them at all.
 - There is no account and no usage statistics. Your files never pass through a server of the project.
 

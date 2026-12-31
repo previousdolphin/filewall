@@ -173,11 +173,11 @@ test("files that can't be looked at aren't gone, however they are asked for", { 
   d.walk = walk; await p.scan(); assert.equal(p.live().filter((q) => q.lost).length, 0); await p.close();
 });
 
-test("before many files are deleted everywhere, somebody is asked", async () => {
+test("before many files are taken for deleted, somebody is asked", async () => {
   const dir = await fs.mkdtemp(path.join(tmp, "asked-")), d = new LocalDisk(dir); for (let i = 0; i < 100; i++) await d.write(`F${i % 4}/${i}.txt`, bytes("x"), null);
   const p = await Place.open(d, { device: "S", name: "B", watch: false }); await p.scan(); p.link = { url: "https://wall.example", cursor: 1 }; for (const q of p.live()) p.set(q, { cloud: { rev: 1, hash: "h", lt: 0, stamp: q.stamp } });
   let asked: string[] = []; p.on((e) => { if (e.type === "vanished") asked = e.ids; }); const rm = async (from: number, to: number) => { for (let i = from; i < to; i++) await fs.rm(path.join(dir, `F${i % 4}/${i}.txt`)); await p.scan(); lose(p); await p.scan(); };
-  await rm(0, 20); assert.deepEqual([asked.length, p.tombs.length, p.docs.size], [0, 20, 80]); await rm(20, 41); assert.deepEqual([asked.length, p.tombs.length, p.docs.size], [21, 20, 80]); await p.confirmVanished(); assert.deepEqual([p.tombs.length, p.docs.size], [41, 59]);
+  await rm(0, 20); assert.deepEqual([asked.length, p.apart.size, p.docs.size], [0, 20, 80]); await rm(20, 41); assert.deepEqual([asked.length, p.apart.size, p.docs.size], [21, 20, 80]); await p.confirmVanished(); assert.deepEqual([p.apart.size, p.docs.size], [41, 59]);
   // Another file under the same name with other capitals: on many disks the old name still leads somewhere.
   const old = p.at("F3/99.txt")!; await fs.rm(path.join(dir, "F3/99.txt")); await sleep(20); await fs.writeFile(path.join(dir, "F3/99.TXT"), "something else, and longer"); await p.scan(); lose(p); await p.scan(); assert.deepEqual([!!p.at("F3/99.txt"), !!p.at("F3/99.TXT"), p.docs.size], [false, true, 59]); assert.ok(old);
   await p.close();

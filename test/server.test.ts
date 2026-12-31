@@ -62,7 +62,7 @@ test("a document keeps the date it has where it comes from, and its versions the
   assert.ok(soon((await send("three", 2)).at)); assert.ok(soon((await send("four", 3, "&at=yesterday")).at)); assert.equal((await send("five", 4, "&at=-99")).at, 0); const ahead = (await send("six", 5, `&at=${Date.now() + 9e9}`)).at - Date.now(); assert.ok(ahead > 200_000 && ahead <= 300_000);
   const versions = (await (await ask("GET", "w/dates1234/docs/dated12/versions")).json()) as { at: number }[]; assert.ok(versions.length > 1); assert.ok(versions.every((v) => soon(v.at)));
   // A month counts from when it was deleted, however old it is.
-  await send("seven", 6, `&at=${old}`); assert.ok(soon(((await (await ask("DELETE", "w/dates1234/docs/dated12?base=7")).json()) as { at: number }).at));
+  await send("seven", 6, `&at=${old}`); assert.ok(soon(((await (await ask("DELETE", "w/dates1234/docs/dated12?base=7&there=1")).json()) as { at: number }).at));
 });
 
 test("a change rings at every device that listens, and at nobody without the key", async () => {
@@ -99,7 +99,7 @@ test("the cloud keeps the versions it shows, and lets the others go a day later"
 });
 
 test("a deleted document loses its versions after a month, unless something else has the same contents", async () => {
-  await put("goner12", "Gone.md", "old words"); await put("goner12", "Gone.md", "shared words", 1); await put("stays12", "Stays.md", "shared words"); await ask("DELETE", `w/${WALL}/docs/goner12?base=2`);
+  await put("goner12", "Gone.md", "old words"); await put("goner12", "Gone.md", "shared words", 1); await put("stays12", "Stays.md", "shared words"); await ask("DELETE", `w/${WALL}/docs/goner12?base=2&there=1`);
   const later = (ms: number) => { rows("UPDATE docs SET at = at - ? WHERE id = 'goner12'", ms); rows("UPDATE loose SET at = at - ?", ms); };
   later(29 * DAY); await tidy(); await tidy(); assert.ok(await there("old words")); later(2 * DAY); await tidy(); assert.ok(await there("old words")); later(2 * DAY); await tidy(); assert.ok(!(await there("old words"))); assert.ok(await there("shared words"));
   assert.equal(((await (await ask("GET", `w/${WALL}/changes?since=0`)).json()) as Changes).docs.find((d) => d.id === "goner12")!.gone, true, "every device still hears that it is gone");
@@ -158,7 +158,7 @@ test("clearing away goes in small lots, and stops without a word if a disk fails
 
 test("unless it is switched on, the cloud keeps everything and only counts", async () => {
   await down(); await up(); const id = "keepall1", lines: string[] = [], log = console.log; for (let i = 0; i < 60; i++) await put(id, "All.md", `kept ${i}`, i); rows("UPDATE versions SET at = ? + rev * 60000 WHERE doc = ?", Date.now() - 20 * HOUR, id); await put(id, "All.md", "kept 60", 60);
-  await put("gonebye1", "Bye.md", "bye"); await ask("DELETE", `w/${WALL}/docs/gonebye1?base=1`); rows("UPDATE docs SET at = at - ? WHERE id = 'gonebye1'", 40 * DAY); rows("UPDATE loose SET at = at - ?", 2 * DAY);
+  await put("gonebye1", "Bye.md", "bye"); await ask("DELETE", `w/${WALL}/docs/gonebye1?base=1&there=1`); rows("UPDATE docs SET at = at - ? WHERE id = 'gonebye1'", 40 * DAY); rows("UPDATE loose SET at = at - ?", 2 * DAY);
   const files = () => readdirSync(join(data, "files", WALL), { recursive: true }).length, was = [files(), JSON.stringify(rows("SELECT * FROM loose ORDER BY hash")), rows("SELECT 1 FROM versions").length]; assert.ok(rows("SELECT 1 FROM loose").length > 5);
   console.log = (t: string) => { lines.push(t); }; try { await tidy(); await tidy(); } finally { console.log = log; }
   assert.deepEqual([files(), JSON.stringify(rows("SELECT * FROM loose ORDER BY hash")), rows("SELECT 1 FROM versions").length], was); assert.equal(lines.length, 2); assert.deepEqual(JSON.parse(lines[0]!), { clearing: "off", wall: WALL, unused: rows("SELECT 1 FROM loose").length }); assert.ok(await there("bye")); for (let i = 0; i <= 60; i++) assert.ok(await there(`kept ${i}`));

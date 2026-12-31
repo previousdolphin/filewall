@@ -220,6 +220,8 @@ export class SharedStore implements Store {
     }
     this.emit({ type: "rows", docs: out, groups: [] }); this.soon();
   }
+  /** The copies are a matter of the wall below, whatever is shown of it. */
+  get apart() { return this.base.apart; }
   async putBack(docs: Doc[]): Promise<void> { this.put(docs.map((d) => { const l = this.lineOf(d.id)!; return { ...l, gone: false, lt: Date.now() }; }), []); }
   private put(lines: ViewDoc[], groups: ViewGroup[]): void {
     for (const g of groups) this.v.groups.set(g.id, g);

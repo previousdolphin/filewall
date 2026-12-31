@@ -20,7 +20,7 @@ import { madeHere } from "./made.ts";
 import { NOT_YOURS, SharedStore } from "./stores/shared.ts";
 import { lineFor } from "../shared/views.ts";
 import type { Shared, ViewDoc, ViewGroup } from "../shared/views.ts";
-import type { Look, Part, Store, StoreEvent, SyncState, WallInfo } from "./stores/store.ts";
+import type { Look, Others, Part, Store, StoreEvent, SyncState, WallInfo } from "./stores/store.ts";
 import { randomId } from "../shared/disk.ts";
 import { drafts } from "./stores/drafts.ts";
 import { offerDrafts } from "./stores/writing.ts";
@@ -58,6 +58,7 @@ export interface Notice { id: number; text: string; tone: "calm" | "warn"; act?:
 export interface Order { by: "name" | "folder" | "kind" | "date" | "size" | "found"; down: boolean }
 export interface Menu { x: number; y: number; ids: string[]; group?: string }
 
+const ASKING = "Asking the cloud whether there is another copy.";
 const COUNTS = "wall-page-counts";
 const ONLY_LOOKING = "This is only a way of looking. To move things, go back to your own arrangement.";
 
@@ -235,7 +236,7 @@ export class Wall {
 
   /** The storage that most needs attention speaks for all of them. */
   get sync(): SyncState {
-    const all = [...this.syncs].filter(([id]) => !id || this.parts.has(id)).map((q) => q[1]).filter((s) => s.state !== "off"), one = (["refused", "offline", "busy", "ok"] as const).map((k) => all.find((s) => s.state === k)).find(Boolean);
+    const all = [...this.syncs].filter(([id]) => !id || this.parts.has(id)).map((q) => q[1]).filter((s) => s.state !== "off"), one = (["refused", "offline", "busy", "ok"] as const).map((k) => all.find((s) => s.state === k && s.error) ?? all.find((s) => s.state === k)).find(Boolean);
     return one ? { ...one, pending: all.reduce((n, s) => n + s.pending, 0) } : { state: "off", pending: 0, at: 0 };
   }
   /** Few enough windows to have every page of the wall up at once. */
@@ -728,18 +729,40 @@ export class Wall {
     this.change({ docs: [{ id, path: join(dirOf(d.path), `${called}${extOf(d.path) ? `.${extOf(d.path)}` : ""}`) }], groups: [] });
   }
 
-  async remove(ids: string[]): Promise<void> {
-    const docs = ids.map((i) => this.docs.get(i)).filter((d) => d !== undefined), names = docs.map((d) => baseOf(d.path) || "That place"), what = names.length === 1 ? names[0] : `${names.length} documents`, { store } = this;
+  /** Each copy of a file is deleted by itself. If this is the last one, it takes a second click. */
+  /** Whether another file on the wall has the same name. */
+  private twins(d: Doc): boolean { const name = baseOf(d.path); for (const o of this.docs.values()) if (o.id !== d.id && baseOf(o.path) === name) return true; return false; }
+  async remove(ids: string[], sure = false): Promise<void> {
+    const docs = ids.map((i) => this.docs.get(i)).filter((d) => d !== undefined), names = docs.map((d) => baseOf(d.path) || "That place"), what = names.length === 1 ? names[0] : `${names.length} documents`, { store } = this, desk = store.kind === "desktop";
     if (!names.length) return;
+    let on: string[] = [];
+    if (store.others && !this.shared) {
+      // Words that were typed a moment ago belong to the copy that stays.
+      await this.flush().catch(() => false);
+      const slow = setTimeout(() => this.say(ASKING), 500), o = await store.others(ids).catch((): Others => ({ only: [], unsure: ids, on: [] }));
+      clearTimeout(slow); this.notices = this.notices.filter((n) => n.text !== ASKING); this.bump();
+      const alone = o.only.length || o.unsure.length;
+      if (alone && !sure) {
+        const lone = o.only.length ? o.only : o.unsure, n = ids.length, m = lone.length, many = m > 1, first = this.docs.get(lone[0]!), name = first ? (this.twins(first) ? first.path : baseOf(first.path)) : "One file";
+        const it = many ? (m === n ? `These ${m.toLocaleString()} files` : `${m.toLocaleString()} of these ${n.toLocaleString()} files`) : n > 1 ? `${name}, one of these ${n.toLocaleString()} files,` : name, low = it.replace(/^These/, "these").replace(/,$/, "");
+        const text = !o.only.length ? `The cloud can’t be reached, so it isn’t certain that there is another copy of ${low}.` : desk ? `${it} ${many ? "are" : "is"} only on this computer. The cloud doesn’t have ${many ? "these versions" : "this version"}.` : `${it} ${many ? "are" : "is"} only in the cloud the way ${many ? "they are" : "it is"} now. None of your computers has ${many ? "these versions" : "this version"}.`;
+        // The button says how much it deletes, which can be more than what the sentence is about.
+        const label = n === 1 ? (desk ? "Move to the trash" : o.only.length ? "Delete the last copy" : "Delete it anyway") : desk ? `Move all ${n.toLocaleString()} to the trash` : `Delete all ${n.toLocaleString()}`;
+        this.say(`Nothing has been deleted yet. ${text}`, "warn", { label, run: () => void this.remove(ids, true) });
+        return;
+      }
+      if (!alone) ({ on } = o);
+    }
     if (this.open && ids.includes(this.open.id)) await this.close();
     this.sheets = this.sheets.filter((q) => !ids.includes(q.id));
     this.sel.clear();
     try {
       await this.store.remove(ids);
-      if (!store.putBack) { this.say(`${what} moved to the trash.`); return; }
+      const kept = on.length ? ` ${on.length > 1 ? `${on.slice(0, -1).join(", ")} and ${on.at(-1)} keep` : `${on[0]![0]!.toUpperCase()}${on[0]!.slice(1)} keeps`} ${on.length > 1 ? "their" : "its"} ${names.length > 1 ? "copies" : "copy"}.` : "";
+      if (!store.putBack) { this.say(`${what} moved to the trash.${kept}`); return; }
       const gone = docs.filter((d) => !this.docs.has(d.id)), back = () => { store.putBack!(gone).then(() => this.say(`${what} ${gone.length === 1 ? "is" : "are"} back.`), (e) => this.say(`That didn't work: ${e instanceof Error ? e.message : e}`, "warn", { label: "Try again", run: back })); };
-      if (gone.length) this.say(this.shared ? `${what} taken out of this view. The ${gone.length === 1 ? "file stays" : "files stay"} where ${gone.length === 1 ? "it is" : "they are"}.` : `${what} deleted from this wall.`, "calm", { label: "Put back", run: back });
-    } catch (e) { this.say(`Couldn't remove it: ${e instanceof Error ? e.message : e}`, "warn"); }
+      if (gone.length) this.say(this.shared ? `${what} taken out of this view. The ${gone.length === 1 ? "file stays" : "files stay"} where ${gone.length === 1 ? "it is" : "they are"}.` : `${what} deleted from this wall.${kept}`, "calm", { label: "Put back", run: back });
+    } catch (e) { this.say(`Couldn’t delete ${what}: ${e instanceof TypeError ? "the cloud can’t be reached right now" : e instanceof Error ? e.message.replace(/\.$/, "") : e}.`, "warn"); }
   }
 
   async add(files: { path: string; bytes: Uint8Array; at?: number }[], place: { x: number; y: number } | null): Promise<void> {

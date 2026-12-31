@@ -1,5 +1,5 @@
 import type { Doc, GroupPatch, MetaPatch, Place, Version } from "../../shared/types.ts";
-import type { Answer, Left, Look, PickSpot, StorageDesk, Store, StoreEvent, WallInfo, Written } from "./store.ts";
+import type { Answer, Apart, ApartDesk, Left, Look, Others, PickSpot, StorageDesk, Store, StoreEvent, WallInfo, Written } from "./store.ts";
 
 /** What the desktop app hands to the window. Everything else about the computer stays out of reach. */
 export interface Bridge {
@@ -40,6 +40,13 @@ export class DesktopStore implements Store {
   create(path: string, bytes: Uint8Array, place: Place | null, part?: string) { return this.bridge.call("create", path, bytes, place, part) as Promise<Doc>; }
   async patch(docs: MetaPatch[], groups: GroupPatch[]) { await this.bridge.call("patch", docs, groups); }
   async remove(ids: string[]) { await this.bridge.call("remove", ids); }
+  others(ids: string[]) { return this.bridge.call("others", ids) as Promise<Others>; }
+  readonly apart: ApartDesk = {
+    list: () => this.bridge.call("apart") as Promise<Apart[]>,
+    bringBack: (part, ids) => this.bridge.call("bringBack", part, ids) as Promise<string[]>,
+    sendUp: async (part, ids) => { await this.bridge.call("sendUp", part, ids); },
+    deleteThere: (part, ids, sure = false) => this.bridge.call("deleteThere", part, ids, sure) as Promise<string[]>,
+  };
   versions(id: string) { return this.bridge.call("versions", id) as Promise<Version[]>; }
   readVersion(id: string, hash: string) { return this.bridge.call("readVersion", id, hash) as Promise<Uint8Array>; }
   async find(q: string, parts: Left[], stop?: AbortSignal) { stop?.addEventListener("abort", () => void this.bridge.call("stopFind"), { once: true }); return (await this.bridge.call("find", q, parts)) as Answer[]; }

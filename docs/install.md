@@ -34,10 +34,10 @@ On Windows this is the way to install it. All packages are on the [release page]
 
 | Computer | File | Size |
 | --- | --- | --- |
-| Mac, Apple silicon | `FileWall-0.3.0-mac-apple-silicon.zip` | 134 MB |
-| Mac, Intel | `FileWall-0.3.0-mac-intel.zip` | 140 MB |
-| Windows 10 or newer, 64-bit | `FileWall-0.3.0-windows.zip` | 173 MB |
-| Linux, x86-64 | `FileWall-0.3.0-linux.tar.gz` | 138 MB |
+| Mac, Apple silicon | `FileWall-0.3.1-mac-apple-silicon.zip` | 134 MB |
+| Mac, Intel | `FileWall-0.3.1-mac-intel.zip` | 140 MB |
+| Windows 10 or newer, 64-bit | `FileWall-0.3.1-windows.zip` | 173 MB |
+| Linux, x86-64 | `FileWall-0.3.1-linux.tar.gz` | 138 MB |
 
 To see which Mac you have, open the Apple menu and choose **About This Mac**. It names either an Apple chip or an Intel processor.
 
@@ -48,13 +48,13 @@ To see which Mac you have, open the Apple menu and choose **About This Mac**. It
 To check a download, compare its checksum with the line for that file in `SHA256SUMS.txt` on the release page. In a terminal on a Mac:
 
 ```sh
-shasum -a 256 ~/Downloads/FileWall-0.3.0-mac-apple-silicon.zip
+shasum -a 256 ~/Downloads/FileWall-0.3.1-mac-apple-silicon.zip
 ```
 
 On Linux the command is `sha256sum`. In PowerShell on Windows:
 
 ```powershell
-Get-FileHash "$HOME\Downloads\FileWall-0.3.0-windows.zip"
+Get-FileHash "$HOME\Downloads\FileWall-0.3.1-windows.zip"
 ```
 
 PowerShell prints capital letters and the list has small ones. That makes no difference.

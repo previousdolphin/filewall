@@ -4,7 +4,9 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { check } from "./versions.mjs";
 
+{ const bad = check(); if (bad.length) throw new Error(`Not everything names the same version:\n${bad.join("\n")}`); }
 if (process.platform !== "darwin") throw new Error("Run this on a Mac.");
 const { version } = JSON.parse(readFileSync("package.json", "utf8")), out = resolve("app/release"), sums = [];
 const wanted = process.argv.slice(2), ALL = [["darwin", "arm64", "mac-apple-silicon"], ["darwin", "x64", "mac-intel"], ["win32", "x64", "windows"], ["linux", "x64", "linux"]].filter((t) => !wanted.length || wanted.includes(t[2]));
@@ -26,3 +28,5 @@ for (const [platform, arch, name] of ALL) {
   console.log(`${name}: ${Math.round(statSync(file).size / 1e6)} MB, ${sum}`);
 }
 writeFileSync(join(out, "SHA256SUMS.txt"), `${sums.join("\n")}\n`);
+// Which source they were made from. scripts/ship.mjs compares.
+writeFileSync(join(out, "MADE.txt"), `${execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim()}\n`);

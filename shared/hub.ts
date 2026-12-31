@@ -10,12 +10,13 @@ export type PartKind = "folder" | "bucket" | "server" | "cloud";
 /** A bucket or a server that the cloud holds the key to, as far as the browser may know. */
 export interface Kept { id: string; kind: PartKind; name: string; where: string; s3?: Omit<S3At, "secret" | "id">; dav?: Omit<DavAt, "password" | "user"> }
 /** A storage as the wall shows it. */
-export interface Part { id: string; name: string; kind: PartKind; where: string; count: number; /** "shut" is a storage that belongs to this wall but couldn't be opened. */ state: "looking" | "ok" | "away" | "shut"; why?: string; found: number; /** How many documents have been read for Find, and how many can be. */ read: [number, number]; /** Folders in it that couldn't be opened. */ blind?: string[]; /** Others who have arranged it, until the person here has said whether one of them is theirs. */ people?: Person[]; /** Nothing can be written in it, so how it hangs is only remembered on this computer. */ shutOut?: boolean; /** It holds more than fits on a wall. */ full?: boolean; /** Files that are listed, but still in someone's cloud. */ distant?: number }
+export interface Part { id: string; name: string; kind: PartKind; where: string; count: number; /** "shut" is a storage that belongs to this wall but couldn't be opened. */ state: "looking" | "ok" | "away" | "shut"; why?: string; found: number; /** How many documents have been read for Find, and how many can be. */ read: [number, number]; /** Folders in it that couldn't be opened. */ blind?: string[]; /** How many files were deleted here and are still in its cloud. */ apart?: number; /** The cloud that has them. */ cloud?: string; /** Others who have arranged it, until the person here has said whether one of them is theirs. */ people?: Person[]; /** Nothing can be written in it, so how it hangs is only remembered on this computer. */ shutOut?: boolean; /** It holds more than fits on a wall. */ full?: boolean; /** Files that are listed, but still in someone's cloud. */ distant?: number }
 export type HubEvent =
   | { type: "rows"; docs: Doc[]; groups: Group[] }
   | { type: "part"; part: Part }
   | { type: "notice"; text: string; tone?: "calm" | "warn" }
-  | { type: "vanished"; part: string; ids: string[] };
+  | { type: "vanished"; part: string; ids: string[] }
+  | { type: "apart"; part: string; ids: string[]; names: string[]; lost: string[]; none: string[]; cloud: "sure" | "unsure" | "off" };
 
 interface Held { place: Place; kind: PartKind; where: string; /** Its corner of the wall. Null until it is known how large it is. */ at: { x: number; y: number } | null; state: Part["state"]; found: number; read: [number, number]; off: () => void }
 
@@ -33,7 +34,7 @@ export class Hub {
   get places(): Place[] { return [...this.held.values()].map((h) => h.place); }
   of(id: string): Place | undefined { for (const h of this.held.values()) if (h.place.docs.has(id)) return h.place; return undefined; }
   private need(id: string): Place { const p = this.of(id); if (!p) throw new Error("That document isn't on the wall any more."); return p; }
-  part(id: string): Part { const h = this.held.get(id)!; return { id, name: h.place.name, kind: h.kind, where: h.where, count: h.place.docs.size, state: h.state, ...(h.place.trouble ? { why: h.place.trouble } : {}), found: h.found, read: h.read, blind: h.place.blind.slice(0, 200), ...(h.place.full ? { full: true } : {}), ...(h.place.others.length ? { people: h.place.others.slice(0, 50) } : {}), ...(h.place.shutOut ? { shutOut: true } : {}), distant: h.place.distant }; }
+  part(id: string): Part { const h = this.held.get(id)!; return { id, name: h.place.name, kind: h.kind, where: h.where, count: h.place.docs.size, state: h.state, ...(h.place.trouble ? { why: h.place.trouble } : {}), found: h.found, read: h.read, ...(h.place.missed.length ? { apart: h.place.missed.length, ...(h.place.link ? { cloud: h.place.link.url } : {}) } : {}), blind: h.place.blind.slice(0, 200), ...(h.place.full ? { full: true } : {}), ...(h.place.others.length ? { people: h.place.others.slice(0, 50) } : {}), ...(h.place.shutOut ? { shutOut: true } : {}), distant: h.place.distant }; }
   parts(): Part[] { return [...this.held.keys()].map((id) => this.part(id)); }
   tell(id: string, to: Partial<Pick<Held, "state" | "read">> = {}): void { const h = this.held.get(id); if (h) { Object.assign(h, to); this.emit({ type: "part", part: this.part(id) }); } }
 
@@ -62,7 +63,7 @@ export class Hub {
       this.tell(id);
     } else if (e.type === "drawer") this.drawer(id);
     else if (e.type === "people") this.tell(id);
-    else if (e.type === "vanished") this.emit({ ...e, part: id });
+    else if (e.type === "vanished" || e.type === "apart") this.emit({ ...e, part: id });
     else if (e.type === "notice") this.emit(e);
   }
   private out(h: Held, g: Group): Group { return { ...g, x: g.x + h.at!.x, y: g.y + h.at!.y, part: h.place.id }; }

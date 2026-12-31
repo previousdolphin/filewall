@@ -17,16 +17,31 @@ export interface Row extends Doc {
   cloud?: { rev: number; hash: string; lt: number; stamp: string; /** What the cloud calls it, and what it was called here at that time, when its name there can't be used here. */ name?: [there: string, here: string]; /** What the cloud last called it, if it has got another name here since then. */ was?: string };
   /** The contents that the cloud wouldn't take, because they are too large. */
   refused?: string;
+  /** Not on this computer any more, and still in the cloud. Such a row hangs nowhere, and `cloud` is what was here last. */
+  apart?: number;
+  /** Such a row that nobody deleted: it never came here, because it is a text of a Scrivener project. */
+  passed?: boolean;
+  /** Deleted in the cloud, and kept here. It isn't sent by itself any more. */
+  alone?: boolean;
+  /** What the cloud had when the two were in step last, before it was deleted there or put back from a backup. With the stamp the file had then. */
+  had?: { rev: number; hash: string; stamp?: string };
+  /** Changed here and in the cloud, and the file can't be written to right now. What was in it lies in `to` already. */
+  split?: { from: string; to: string };
+  /** Somebody wants it in the cloud again. */
+  again?: boolean;
   /** When the file went missing. It gets a few seconds to come back, because Word saves by swapping files. */
   lost?: number;
 }
 export interface GroupRow extends Group { cloudLt?: number }
+/** Until version 0.3.0: deleted here, and the cloud was to delete it as well. */
 export interface Tomb { id: string; rev: number }
 export interface Written { id: string; stamp: string; /** Set when your edit was kept as a copy, because the file had changed underneath you. */ copied?: string }
 export type PlaceEvent =
   | { type: "rows"; docs: Doc[]; groups: Group[] }
   | { type: "notice"; text: string; tone?: "calm" | "warn" }
   | { type: "vanished"; ids: string[] }
+  /** These were deleted here outside the app, and the cloud still has them. `lost` are the names of those whose last contents it never got. */
+  | { type: "apart"; ids: string[]; names: string[]; lost: string[]; /** Those the cloud doesn't have at all. */ none: string[]; /** Whether that is known for certain: the cloud may be out of reach, or the syncing may be off. */ cloud: "sure" | "unsure" | "off" }
   | { type: "looking"; found: number; done: boolean }
   /** Something may be new in the drawers: other devices leave things there. */
   | { type: "drawer" }
@@ -39,7 +54,7 @@ export type PlaceEvent =
   /** Something a person did, which other devices should hear about. */
   | { type: "touched" };
 
-export interface Facts { id: string; name: string; tombs: Tomb[]; link: Link | null; heard: Record<string, string>; /** Something was moved here that the other devices haven't been told. */ untold?: boolean; /** What this device was called when it wrote its part of the index. */ as?: string; /** How finely this device's part of the index is cut. Missing if it has to be written again. */ depth?: number; /** Whose wall this is. */ who?: string; /** Nobody has said yet. */ asks?: boolean; /** The folders that documents were in before, for their earlier versions. */ trail?: Record<string, string[]>; /** Since when it isn't known which storage this is. */ unsure?: number }
+export interface Facts { id: string; name: string; tombs: Tomb[]; link: Link | null; heard: Record<string, string>; /** Something was moved here that the other devices haven't been told. */ untold?: boolean; /** What this device was called when it wrote its part of the index. */ as?: string; /** How finely this device's part of the index is cut. Missing if it has to be written again. */ depth?: number; /** Whose wall this is. */ who?: string; /** Nobody has said yet. */ asks?: boolean; /** The folders that documents were in before, for their earlier versions. */ trail?: Record<string, string[]>; /** Since when it isn't known which storage this is. */ unsure?: number; /** Written by a version that knows of copies that are deleted one by one. An older one leaves it out. */ copies?: boolean }
 /** Somebody whose wall is in the storage. */
 /** A larger file in the drawer isn't a part of an index, whatever its name says. */
 const LARGEST_PIECE = 40_000_000;
@@ -47,7 +62,13 @@ export interface Person { who: string; name: string; device: string; at: number 
 /** What the cloud calls it. That can be another name than here, if this computer can't have a file with that name. */
 export const there = (d: Row): string => (d.cloud?.name?.[1] === d.path ? d.cloud.name[0] : d.path);
 /** Which cloud, how much of its news has been heard, and the news that couldn't be followed yet. */
-export interface Link { url: string; cursor: number; /** Which cloud at that address it was. */ epoch?: string; held?: Doc[] }
+export interface Link { url: string; cursor: number; /** Which cloud at that address it was. */ epoch?: string; held?: Doc[]; /** The id under which that cloud knows this computer's copies. */ as?: string; /** In neither place, as far as is known: deleted here while the cloud had none, or the other way round. If there is one after all, or somebody puts it back, it doesn't come back here. */ parted?: Record<string, Parted>; /** What is noted here has to be compared with everything the cloud has. */ check?: boolean; /** Names of files that were deleted there, and nobody here has been told yet. */ left?: string[]; /** By cloud, what was deleted here while that one was in use. */ before?: Record<string, string[]> }
+/** `only` is there if the cloud never said it had such a document. Then just what has these very contents is meant, and not somebody else's new file of the same name. */
+export interface Parted { at: number; only?: string }
+/** There is a file of that name already, and the wall hasn't seen it yet. */
+export class Unseen extends Error {}
+/** The file isn't where it was, and nobody knows yet what became of it. */
+export class Missing extends Error {}
 /** Where a place keeps its memory between runs. */
 export interface Keeper {
   load(): Promise<{ facts: Facts; docs: Row[]; groups: GroupRow[] } | null>;
@@ -76,6 +97,14 @@ export class Place {
   docs = new Map<string, Row>();
   groups = new Map<string, GroupRow>();
   tombs: Tomb[] = [];
+  /** What this computer has let go of while the cloud kept its copy. Each can be brought back. */
+  apart = new Map<string, Row>();
+  /** Those among them that somebody deleted here. The others never came. */
+  get missed(): Row[] { return [...this.apart.values()].filter((d) => !d.passed); }
+  /** Whether the cloud's news arrives. Whoever keeps the two in step says so. */
+  follows: () => "sure" | "unsure" | "off" = () => "off";
+  /** Other computers that look at the very same files, for example through Dropbox. */
+  beside = new Set<string>();
   link: Link | null = null;
   /** This device's name, shown on versions and copies. */
   readonly device: string;
@@ -105,7 +134,7 @@ export class Place {
   /** Why it can't be reached, while it can't. */
   trouble = "";
 
-  private deviceId: string;
+  deviceId: string;
   private me: { id: string; name: string } | undefined;
   private keeper: Keeper;
   private listeners = new Set<(e: PlaceEvent) => void>();
@@ -148,15 +177,24 @@ export class Place {
 
   /** Opens a storage with what is remembered about it. `scan` then finds out what is really there. */
   static async open(disk: Disk, o: PlaceOptions): Promise<Place> {
-    const p = new Place(disk, o), was = await p.keeper.load();
+    const p = new Place(disk, o), was = await p.keeper.load(), mend: string[] = [];
     if (was) {
       p.id = was.facts.id; p.name = was.facts.name; p.tombs = was.facts.tombs; p.link = was.facts.link; p.heard = was.facts.heard ?? {}; p.untold = !!was.facts.untold; p.depth = was.facts.as && was.facts.as !== p.deviceId ? undefined : was.facts.depth; p.trail = was.facts.trail ?? {}; p.unsure = was.facts.unsure ?? 0;
       // Before everyone had a wall of their own, nobody was asked who they are. Then it has to be written again.
       if (was.facts.who === undefined && p.who) { p.depth = undefined; p.asks = true; } else p.who = was.facts.who ?? p.who;
       for (const g of was.groups) if (isId(g.id)) p.groups.set(g.id, soundGroup(g));
-      for (const d of was.docs) p.add(soundRow(d));
+      for (const d of was.docs) if (d.apart) p.apart.set(d.id, soundRow(d));
+      for (const { ...d } of was.docs) {
+        if (d.apart) continue;
+        // Version 0.3.0 doesn't know these notes, and left them there when it sent such a file up or got it back.
+        if (d.alone && d.cloud?.rev) { delete d.alone; delete d.had; delete d.again; mend.push(d.id); }
+        if (p.apart.has(d.id)) mend.push(d.id);
+        p.add(soundRow(d));
+      }
+      // It didn't note either what it deleted. So if one like that was at work, that has to be found out.
+      if (p.link && !was.facts.copies) p.link.check = true;
     }
-    if (was) { p.dirty.docs.clear(); p.unshared.clear(); p.unsharedGroups = false; } else await p.fromBefore();
+    if (was) { p.dirty.docs.clear(); p.unshared.clear(); p.unsharedGroups = false; for (const id of mend) p.mark(id); } else await p.fromBefore();
     // Two storages with one id for two files: what is meant for one would go to the other.
     for (const d of [...p.docs.values()]) if (!d.cloud && p.elsewhere(d.id)) { p.dropRow(d); p.add({ ...d, id: randomId(), rev: 0 }); }
     if (o.wall) {
@@ -305,7 +343,7 @@ export class Place {
   // ── Rows ──────────────────────────────────────────────────────────────────
 
   /** Names of documents become names of folders in the drawer, and paths lead to files, so neither may lead out of here. */
-  add(d: Row): void { if (!isId(d.id) || !staysIn(d.path)) return; this.docs.set(d.id, d); this.index(d, 1); this.keyed(d, 1); this.mark(d.id); this.stale(d.id); }
+  add(d: Row): void { if (!isId(d.id) || !staysIn(d.path)) return; this.apart.delete(d.id); this.unpart(d.id); this.docs.set(d.id, d); this.index(d, 1); this.keyed(d, 1); this.mark(d.id); this.stale(d.id); }
   /** Every change to a row goes through here, so the lookups stay right. */
   set(d: Row, to: Partial<Row>): void {
     const moves = to.path !== undefined && to.path !== d.path, was = moves ? d.cloud?.was ?? there(d) : "";
@@ -342,13 +380,14 @@ export class Place {
   private mates(grp: string): Row[] { return [...(this.inGrp.get(grp) ?? [])].map((id) => this.docs.get(id)!); }
   /**
    * An id for a file that is new here. If another device knows the file already, it is the id it has there: earlier
-   * versions and suggestions are filed under it. An id another device uses for a different file is never taken.
+   * versions and suggestions are filed under it. An id another device uses for a different file is never taken, and neither
+   * is that of a file that was deleted here and in the cloud: somebody can still put that one back there.
    */
   private newId(path: string): string {
     const key = this.keyOf(path), told = this.claims.get(key)?.id;
-    if (told && !this.docs.has(told) && !this.names.has(told) && !this.elsewhere(told)) return told;
+    if (told && !this.docs.has(told) && !this.apart.has(told) && !this.names.has(told) && !this.elsewhere(told)) return told;
     let id = key;
-    for (let n = 2; this.docs.has(id) || this.names.has(id) || this.elsewhere(id) || (this.claimed.get(id) ?? key) !== key; n++) id = this.keyOf(`${path}/${n}`);
+    for (let n = 2; this.docs.has(id) || this.apart.has(id) || this.names.has(id) || this.link?.parted?.[id] || this.elsewhere(id) || (this.claimed.get(id) ?? key) !== key; n++) id = this.keyOf(`${path}/${n}`);
     return id;
   }
   /** By key, what other devices call the files that aren't here yet, or that have another id here. */
@@ -502,6 +541,9 @@ export class Place {
 
   /** Works out what new and missing files mean, and tells everyone. */
   private async reckon(fresh: Entry[], missing: Row[], changed: Set<string>): Promise<void> {
+    // A file can turn up in one folder before the other one, which it has left, was looked into. It is the same document all the same.
+    const keys = new Set(fresh.flatMap((e) => e.key ?? [])), known = new Set(missing);
+    if (keys.size) for (const d of this.docs.values()) if (d.key && keys.has(d.key) && !known.has(d) && !(await this.disk.stat(d.path).catch(() => true))) missing.push(d);
     const at = Date.now(), gone = new Set(missing), added: Entry[] = [], carried: [d: Row, from: string][] = [];
     let told = false;
     if (missing.length && fresh.length) {
@@ -513,10 +555,16 @@ export class Place {
         // Some systems give the number of a deleted file to the next new one, so the number alone isn't enough.
         let d = (moved && (moved.stamp === e.stamp || extOf(moved.path) === extOf(e.path)) && moved) || byStamp.get(e.stamp) || null;
         if (d && !gone.has(d)) d = null;
+        // Two files out of one archive can have the same size and the same date. If it isn't the file itself that has moved, what is in it decides.
+        let sure = true;
+        if (d && d !== moved && e.key && d.key) {
+          const h = d.hash && !e.away && e.size < MAX_READ ? await this.hashAt(e.path).catch(() => "") : "";
+          if (h && h !== d.hash) d = null; else sure = !!h;
+        }
         if (!d && !e.away && e.size < MAX_READ && bySize.get(e.size)?.some((q) => gone.has(q))) { const h = await this.hashAt(e.path).catch(() => ""); d = bySize.get(e.size)!.find((q) => gone.has(q) && q.hash === h) ?? null; }
         if (!d) { added.push(e); continue; }
         gone.delete(d); delete d.lost; this.held.delete(d.id); carried.push([d, d.path]);
-        this.set(d, { path: e.path, mtime: e.mtime, size: e.size, key: e.key, away: e.away, lt: this.after(d), ...(d.stamp === e.stamp ? {} : { stamp: e.stamp, hash: "" }) });
+        this.set(d, { path: e.path, mtime: e.mtime, size: e.size, key: e.key, away: e.away, lt: this.after(d), ...(d.stamp === e.stamp && sure ? {} : { stamp: e.stamp, hash: "", ...(d.cloud ? { cloud: { ...d.cloud, stamp: "" } } : {}) }) });
         changed.add(d.id); told = true;
       }
     } else for (const f of fresh) added.push(f); // one at a time: a call can't take a hundred thousand arguments
@@ -536,7 +584,7 @@ export class Place {
     // a folder that went away as a whole may just not be shared with this person any more, which is no reason to delete it in the cloud.
     const ask = (overdue.length > 5 && overdue.length > this.docs.size / 2) || (this.link && overdue.length > MANY) ? new Set(overdue) : this.link ? await this.folderGone(overdue) : new Set<Row>();
     if (ask.size) { for (const d of ask) this.held.add(d.id); this.emit({ type: "vanished", ids: [...ask].map((d) => d.id) }); }
-    for (const d of overdue) if (!ask.has(d)) { this.forget(d); changed.add(d.id); }
+    this.letGo(overdue.filter((d) => !ask.has(d)), changed);
     this.publish(changed, groups);
     this.shareLater();
     if (changed.size) this.emit({ type: "touched" }); // other devices should hear about it, whoever did it
@@ -554,6 +602,12 @@ export class Place {
     });
     return some === late ? late.filter((d) => gone.has(d)) : gone.size === some.length ? late : [];
   }
+  /** Files that were deleted here, by something other than the app. Whoever did it hears where there is another copy, and where there is none. */
+  private letGo(list: Row[], changed: Set<string>): void {
+    const kept = list.filter((d) => d.cloud), ids = kept.map((d) => d.id), names = kept.map((d) => baseOf(d.path)), name = (l: Row[]) => l.map((d) => baseOf(d.path)), lost = name(kept.filter((d) => d.cloud!.stamp !== d.stamp)), none = this.link ? name(list.filter((d) => !d.cloud)) : [];
+    for (const d of list) { this.forget(d); changed.add(d.id); }
+    if (ids.length || none.length) this.emit({ type: "apart", ids, names, lost, none, cloud: this.follows() });
+  }
   /** Those among them whose folder isn't there any more either. */
   private async folderGone(lost: Row[]): Promise<Set<Row>> {
     const out = new Set<Row>(), dirs = new Map<string, Row[]>();
@@ -570,7 +624,7 @@ export class Place {
     return this.run(async () => {
       const ids = [...this.held];
       this.held.clear();
-      for (const id of ids) { const d = this.docs.get(id); if (d?.lost) this.forget(d); }
+      this.letGo(ids.map((id) => this.docs.get(id)).filter((d) => !!d?.lost) as Row[], new Set());
       this.publish(ids);
       this.emit({ type: "touched" });
     });
@@ -588,9 +642,12 @@ export class Place {
     const make = (e: Entry, id: string, p: Spot): void => { this.add({ id, path: e.path, ...p, lt: 0, stamp: e.stamp, hash: "", size: e.size, rev: 0, by: this.device, at: e.mtime, gone: false, mtime: e.mtime, ...(e.key ? { key: e.key } : {}), ...(e.away ? { away: true } : {}) }); changed.add(id); };
     const groups = new Set<string>(), rest: { id: string; path: string; seq?: number }[] = [], entries = new Map<string, Entry>(), taken = new Set<string>();
     added.sort((a, b) => (a.path < b.path ? -1 : 1));
+    const back = this.apart.size ? new Map([...this.apart.values()].map((d) => [d.path.toLowerCase(), d])) : null;
     const joining = new Map<string, { e: Entry; id: string }[]>(), homes = new Map<string, string | null>();
     for (const e of added) {
       if (turns.over) await turns.give();
+      const known = back?.get(e.path.toLowerCase());
+      if (known && this.apart.has(known.id)) { this.comeBack(known, e); changed.add(known.id); groups.add(known.grp); continue; }
       let id = this.newId(e.path);
       while (taken.has(id)) id = randomId();
       taken.add(id);
@@ -627,6 +684,17 @@ export class Place {
       for (const b of await this.blocks(plan.groups.map((g) => g.id), turns)) laid.set(b.id, b);
     }
     return groups;
+  }
+  /**
+   * A file is there again under the name of one that is only in the cloud by now: put back from the trash, or written
+   * anew. It is the same document and hangs where it did, and what is in it now comes after what the two last agreed on.
+   */
+  private comeBack(was: Row, e: Entry, more: Partial<Row> = {}): Row {
+    const { apart: _, passed: _p, away: _a, key: _k, ...d } = was, g = this.groups.get(d.grp), row: Row = { ...d, stamp: e.stamp, hash: "", size: e.size, mtime: e.mtime, at: e.mtime, by: this.device, ...(e.key ? { key: e.key } : {}), ...(e.away ? { away: true } : {}), cloud: d.cloud?.rev ? { ...d.cloud, stamp: "" } : undefined, ...more };
+    this.names.delete(d.id); this.add(row);
+    if (e.path !== d.path) this.set(row, { path: e.path, lt: this.after(row) });
+    if (g?.gone) this.setGroup({ ...g, gone: false, lt: this.now(g.lt) }); else this.hold(d.grp);
+    return row;
   }
   /** How much room each group takes. Only the ones in which something has changed since are measured again. */
   private sizes = new Map<string, { w: number; h: number }>();
@@ -668,7 +736,12 @@ export class Place {
   // ── Things the wall asks for ──────────────────────────────────────────────
 
   async read(id: string): Promise<{ bytes: Uint8Array; stamp: string }> {
-    const d = this.need(id), { bytes, entry } = await this.disk.read(d.path);
+    const from = this.need(id).path, { bytes, entry } = await this.disk.read(from).catch(async (e: unknown) => {
+      // It may be getting another name at this very moment. Then it is read under that one.
+      await this.moving.get(id);
+      const now = this.docs.get(id); if (!now || now.path === from) throw e;
+      return this.disk.read(now.path);
+    });
     const hash = await sha256(bytes);
     this.learn(id, entry.stamp, hash);
     const now = this.docs.get(id);
@@ -676,7 +749,35 @@ export class Place {
     else if (now) void this.glanceOr(dirOf(now.path));
     return { bytes, stamp: entry.stamp };
   }
-  private glanceOr(dir: string): Promise<void> { return this.disk.look ? this.glance([dir]) : this.scan(); }
+  private glanceOr(dir: string): Promise<void> { return this.lookIn([dir]); }
+  /** Looks at a few folders right now, if this storage can do that, and otherwise at everything. */
+  lookIn(dirs: string[]): Promise<void> { return this.disk.look ? this.glance(dirs) : this.scan(); }
+  /** Whether these files are still the way they were when somebody looked last. If not, their folders are looked at. */
+  async recheck(ids: string[]): Promise<void> {
+    const dirs = new Set<string>();
+    await few(ids.map((id) => this.docs.get(id)).filter((d) => !!d), async (d) => { const e = await this.disk.stat(d.path).catch(() => undefined); if (e !== undefined && e?.stamp !== d.stamp) dirs.add(dirOf(d.path)); });
+    if (dirs.size) await this.lookIn([...dirs]);
+  }
+  /** Whether there is a file of that name that the wall doesn't know yet. */
+  async unseen(path: string): Promise<boolean> { return !this.at(path, true) && !!(await this.disk.stat(path).catch(() => null)); }
+  /**
+   * What a path from elsewhere is called on this disk. Many disks don't tell capitals apart, and a folder keeps the ones it
+   * had first. Without this, two computers would go on renaming a folder for each other.
+   */
+  async asHere(path: string): Promise<string> {
+    const { look, flat } = this.disk, dirs = dirOf(path).split("/").filter(Boolean);
+    if (!look || flat || !dirs.length || this.below.has(dirOf(path))) return path;
+    let at = "";
+    for (const [i, name] of dirs.entries()) {
+      const want = join(at, name);
+      if (this.below.has(want)) { at = want; continue; }
+      // It isn't there, so it is made the way it is written.
+      if (!(await look.call(this.disk, want).catch(() => null))) return [want, ...dirs.slice(i + 1), baseOf(path)].join("/");
+      const names = (await look.call(this.disk, at).catch(() => null))?.dirs ?? [];
+      at = join(at, names.includes(name) ? name : names.find((n) => n.toLowerCase() === name.toLowerCase()) ?? name);
+    }
+    return join(at, baseOf(path));
+  }
   private learn(id: string, stamp: string, hash: string): void { this.known.delete(id + stamp); this.known.set(id + stamp, hash); if (this.known.size > 2000) this.known.delete(this.known.keys().next().value!); }
 
   /** Does something to the files, and says it in plain words if this person isn't allowed to. */
@@ -744,14 +845,17 @@ export class Place {
 
   create(rel: string, bytes: Uint8Array, place: Spot | null): Promise<Row> { return this.run(async () => { const d = await this.makeNow(rel, bytes, place); this.shareSoon(); this.emit({ type: "touched" }); return d; }); }
 
-  private async makeNow(rel: string, bytes: Uint8Array, place: Spot | null, more: Partial<Row> = {}, exact = false): Promise<Row> {
+  private async makeNow(rel: string, bytes: Uint8Array, place: Spot | null, more: Partial<Row> = {}, exact = false, beside = false): Promise<Row> {
     // A Scrivener project isn't a folder to put things in. They go beside it.
     const hash = await sha256(bytes), inner = projectOf(rel), want = cleanPath(inner ? join(dirOf(inner), baseOf(rel)) : rel, exact ? () => true : this.sameDir);
     for (let n = 0; ; n++) {
       const p = await this.freeName(want);
+      // What comes from the cloud may be here already, brought by something else a moment ago. Then it isn't put beside that under another name.
+      if (exact && !beside && p !== want && !this.at(want, true)) throw new Unseen();
       try {
-        const e = await this.asked(() => this.disk.write(p, bytes, null), `Adding files to ${folderName(dirOf(p)) || this.name} isn't allowed for you.`), id = more.id ?? this.newId(p), groups = new Set<string>();
-        if (place) { this.hold(place.grp); groups.add(place.grp); this.add({ id, path: p, ...soundSpot(place), lt: this.now(), stamp: e.stamp, hash, size: e.size, rev: 0, by: this.device, at: Date.now(), gone: false, mtime: e.mtime, key: e.key, ...more }); }
+        const e = await this.asked(() => this.disk.write(p, bytes, null), `Adding files to ${folderName(dirOf(p)) || this.name} isn't allowed for you.`), known = more.id ? undefined : [...this.apart.values()].find((d) => d.path.toLowerCase() === p.toLowerCase()), id = more.id ?? known?.id ?? this.newId(p), groups = new Set<string>();
+        if (known) { this.comeBack(known, e, { hash, at: Date.now() }); if (place) this.set(this.docs.get(id)!, { ...soundSpot(place), lt: this.now(known.lt) }); groups.add(this.docs.get(id)!.grp); }
+        else if (place) { this.hold(place.grp); groups.add(place.grp); this.add({ id, path: p, ...soundSpot(place), lt: this.now(), stamp: e.stamp, hash, size: e.size, rev: 0, by: this.device, at: Date.now(), gone: false, mtime: e.mtime, key: e.key, ...more }); }
         else { const c = new Set<string>(); for (const g of await this.hang([e], c)) groups.add(g); const d = this.docs.get([...c][0]!)!; this.set(d, { hash, at: Date.now(), lt: this.now() }); this.learn(d.id, d.stamp, hash); this.publish([d.id], groups); return d; }
         this.learn(id, e.stamp, hash);
         this.publish([id], groups);
@@ -820,7 +924,8 @@ export class Place {
    */
   async replaceNow(d: Row, bytes: Uint8Array, row: Doc, safe = ""): Promise<boolean> {
     const now = await this.disk.stat(d.path);
-    if (now) {
+    if (!now) throw new Missing(); // perhaps it was deleted a moment ago, and then it mustn't come back
+    {
       const disk = now.stamp === d.cloud?.stamp ? d.cloud.hash : await this.hashAt(d.path);
       if (disk === row.hash) { this.follow(d, now, row.hash, row.by, now.stamp === d.stamp ? d.at : now.mtime); return true; } // the same already, so it keeps the date it has here
       if (disk !== d.cloud?.hash && disk !== safe) return false;
@@ -834,10 +939,10 @@ export class Place {
     if (now) await this.keepVersion(d, now.stamp);
     this.follow(d, await this.disk.write(d.path, bytes, now?.stamp ?? null), row.hash, row.by, row.at);
   }
-  /** `as` is the name to give it here. */
-  async addFromCloudNow(row: Doc, bytes: Uint8Array, as = row.path): Promise<Row> {
+  /** `as` is the name to give it here. If a file nobody has seen yet has that name, it throws, unless it may go `beside` that. */
+  async addFromCloudNow(row: Doc, bytes: Uint8Array, as = row.path, beside = false): Promise<Row> {
     const { grp, col, ord, rows, fit, min } = row;
-    const d = await this.makeNow(as, bytes, { grp, col, ord, rows, fit, min, ...shaped(row) }, { id: row.id, lt: row.lt, hash: row.hash, rev: row.rev, by: row.by, at: row.at }, true);
+    const d = await this.makeNow(as, bytes, { grp, col, ord, rows, fit, min, ...shaped(row) }, { id: row.id, lt: row.lt, hash: row.hash, rev: row.rev, by: row.by, at: row.at }, true, beside);
     if (d.path !== as) this.set(d, { lt: this.now(row.lt) });
     return d;
   }
@@ -845,10 +950,18 @@ export class Place {
   async makeWay(path: string, id: string): Promise<void> { const q = this.at(path, true); if (!q || q.id === id || id > q.id || q.lost) return; await this.moveFile(q, await this.freeName(q.path), true); this.set(q, { lt: this.after(q) }); }
   /** `exact` is for names that are in use on another computer already. They are taken as they are. */
   async moveFile(d: Row, to: string, exact = false): Promise<void> {
+    const job = this.moveNow(d, to, exact), over = job.catch(() => {});
+    this.moving.set(d.id, over);
+    try { await job; } finally { if (this.moving.get(d.id) === over) this.moving.delete(d.id); }
+  }
+  /** The files that are getting another name right now. */
+  private moving = new Map<string, Promise<void>>();
+  private async moveNow(d: Row, to: string, exact: boolean): Promise<void> {
     const named = extOf(to) === extOf(d.path) ? to : `${to}.${extOf(d.path)}`, want = exact && isPath(named) ? named : cleanPath(named, this.sameDir);
     if (want === d.path) return;
-    const from = d.path, p = await this.freeName(want, from), e = await this.asked(() => this.disk.move(from, p), dirOf(from) === dirOf(p) ? "changing its name isn't allowed for you" : "moving it there isn't allowed for you"), h = d.hash;
-    this.set(d, { path: p, stamp: e.stamp, mtime: e.mtime, key: e.key, size: e.size, ...(d.cloud && d.cloud.stamp === d.stamp ? { cloud: { ...d.cloud, stamp: e.stamp } } : {}) });
+    // If another program has written in it since, what is known about it isn't true any more, whatever name it gets.
+    const from = d.path, p = await this.freeName(want, from), was = await this.disk.stat(from), same = was?.stamp === d.stamp, e = await this.asked(() => this.disk.move(from, p), dirOf(from) === dirOf(p) ? "changing its name isn't allowed for you" : "moving it there isn't allowed for you"), h = same ? d.hash : "";
+    this.set(d, { path: p, stamp: e.stamp, mtime: e.mtime, key: e.key, size: e.size, ...(same ? {} : { hash: "", by: this.device, at: e.mtime }), ...(same && d.cloud && d.cloud.stamp === d.stamp ? { cloud: { ...d.cloud, stamp: e.stamp } } : {}), ...(same && d.had?.stamp === d.stamp ? { had: { ...d.had, stamp: e.stamp } } : {}) });
     if (h) this.learn(d.id, e.stamp, h);
     this.left(d.id, from, p);
   }
@@ -857,26 +970,29 @@ export class Place {
     const spot = justBelow(this.mates(d.grp), d.id);
     return this.makeNow(copyPath(d.path, this.device, new Date()), (await this.disk.read(d.path)).bytes, spot && { ...spot, ...alikeOf(d) });
   }
-  /** To the trash, unless it has gone by itself. */
-  async discard(d: Row): Promise<void> { if (await this.disk.stat(d.path)) await this.disk.trash(d.path); }
-  /** Whether the file still holds what the cloud and this device last agreed on. The last look may have been a while ago. */
-  async agreesNow(d: Row): Promise<boolean> {
-    const now = await this.disk.stat(d.path);
-    return !!d.cloud && (!now || now.stamp === d.cloud.stamp || (await this.hashAt(d.path)) === d.cloud.hash);
-  }
-  /** Off the wall. If the cloud knows this document, it will be told. */
+  /** Off the wall. If the cloud has this document, it keeps it, and it can come back from there. */
   forget(d: Row): void {
     this.names.set(d.id, d.path);
     this.dropRow(d);
     this.held.delete(d.id);
-    if (d.cloud) { this.tombs.push({ id: d.id, rev: d.cloud.rev }); this.dirty.facts = true; }
+    if (d.cloud) { const { lost: _, ...row } = d; this.keepApart({ ...row, apart: Date.now() }); }
+    else this.part(d.id, d.alone || d.again || d.had ? undefined : d.hash); // the cloud may have one all the same, and that is no reason for it to come back here
     this.emit({ type: "rows", docs: [strip({ ...d, gone: true })], groups: [] });
   }
+
+  keepApart(d: Row): void { this.unpart(d.id); this.apart.set(d.id, d); this.mark(d.id); }
+  /** It is in neither place any more, as far as anybody here knows. */
+  part(id: string, only?: string): void { if (this.link && !this.docs.has(id)) { (this.link.parted ??= {})[id] = { at: Date.now(), ...(only === undefined ? {} : { only }) }; this.factsChanged(); } }
+  /** It is in one of them again. */
+  private unpart(id: string): void { if (this.link?.parted?.[id]) { delete this.link.parted[id]; this.factsChanged(); } }
+  dropApart(id: string): void { if (!this.apart.delete(id)) return; this.dirty.docs.delete(id); this.dirty.gone.add(id); this.saveSoon(); }
 
   publish(ids: Iterable<string>, groupIds: Iterable<string> = []): void {
     const gs = new Set(groupIds), docs: Doc[] = [];
     for (const id of new Set(ids)) { const d = this.docs.get(id); if (d) { docs.push(strip(d)); if (d.lt || d.rev) gs.add(d.grp); } }
-    for (const g of this.groups.values()) if (!g.gone && !this.inGrp.has(g.id)) { this.setGroup({ ...g, gone: true, lt: this.now(g.lt) }); gs.add(g.id); }
+    const empty = [...this.groups.values()].filter((g) => !g.gone && !this.inGrp.has(g.id));
+    // A group whose last file is only in the cloud by now is still a group there.
+    if (empty.length) { const kept = new Set([...this.apart.values()].map((d) => d.grp)); for (const g of empty) if (!kept.has(g.id)) { this.setGroup({ ...g, gone: true, lt: this.now(g.lt) }); gs.add(g.id); } }
     const groups = [...gs].map((id) => this.groups.get(id)).filter((g) => g !== undefined).map(({ cloudLt: _, ...g }) => g);
     if (docs.length || groups.length) this.emit({ type: "rows", docs, groups });
   }
@@ -1016,6 +1132,7 @@ export class Place {
     if (this.unsure) { this.emit({ type: "drawer" }); return; }
     const ids = new Set<string>(), gs = new Set<string>(), given = new Set<string>(), mine = this.fresh;
     const all = (await this.disk.notes.list("layout").catch(() => [])).filter((n) => n.name.endsWith(".json")).sort((a, b) => inOrder(a.name, b.name));
+    this.beside = new Set(all.map((n) => deviceOf(n.name)).filter((d) => d && d !== this.deviceId));
     if (mine || this.asks) {
       this.others = this.who && !all.some((n) => whoOf(n.name) === this.who && deviceOf(n.name) !== this.deviceId) ? await this.people(all) : [];
       if (this.asks !== this.others.length > 0) { this.asks = !this.asks; this.factsChanged(); }
@@ -1130,13 +1247,14 @@ export class Place {
     if (!docs.size && !gone.size && !groups.size && !facts) return;
     try {
       await this.keeper.save({
-        ...(facts ? { facts: { id: this.id, name: this.name, tombs: this.tombs, link: this.link, heard: this.heard, as: this.deviceId, untold: this.untold, trail: this.trail, ...(this.unsure ? { unsure: this.unsure } : {}), ...(this.asks ? { asks: true } : { who: this.who }), ...(this.depth === undefined || this.unshared.size || this.unsharedGroups ? {} : { depth: this.depth }) } } : {}),
-        docs: [...docs].map((id) => this.docs.get(id)).filter((d) => d !== undefined), gone: [...gone], groups: [...groups].map((id) => this.groups.get(id)!),
+        ...(facts ? { facts: { id: this.id, name: this.name, tombs: this.tombs, link: this.link, heard: this.heard, as: this.deviceId, untold: this.untold, trail: this.trail, copies: true, ...(this.unsure ? { unsure: this.unsure } : {}), ...(this.asks ? { asks: true } : { who: this.who }), ...(this.depth === undefined || this.unshared.size || this.unsharedGroups ? {} : { depth: this.depth }) } } : {}),
+        docs: [...docs].map((id) => this.docs.get(id) ?? this.apart.get(id)).filter((d) => d !== undefined), gone: [...gone], groups: [...groups].map((id) => this.groups.get(id)!),
       });
     } catch (e) {
       // Nothing of it was written, so all of it still has to be. What has changed since then counts.
-      for (const id of docs) if (this.docs.has(id)) this.dirty.docs.add(id);
-      for (const id of gone) if (!this.docs.has(id)) this.dirty.gone.add(id);
+      const has = (id: string) => this.docs.has(id) || this.apart.has(id);
+      for (const id of docs) if (has(id)) this.dirty.docs.add(id);
+      for (const id of gone) if (!has(id)) this.dirty.gone.add(id);
       for (const id of groups) this.dirty.groups.add(id);
       this.dirty.facts ||= facts;
       throw e;
@@ -1175,7 +1293,7 @@ class Turns {
   async give(): Promise<void> { await new Promise((ok) => setTimeout(ok)); this.since = performance.now(); }
 }
 const takeFrom = (m: Map<string, Set<string>>, k: string, id: string) => { const s = m.get(k); s?.delete(id); if (s && !s.size) m.delete(k); };
-export const strip = ({ mtime: _m, key: _k, cloud: _c, lost: _l, refused: _r, ...d }: Row): Doc => d;
+export const strip = ({ mtime: _m, key: _k, cloud: _c, lost: _l, refused: _r, apart: _a, passed: _p, alone: _o, again: _g, had: _d, split: _s, ...d }: Row): Doc => d;
 export const message = (e: unknown) => (e instanceof Error ? e.message.replace(/^E[A-Z]+: /, "") : String(e));
 
 /** A change can't come from far in the future. Without this, one wrong clock would win for ever. */
@@ -1186,7 +1304,7 @@ export function soundRow<D extends Doc & Partial<Row>>(d: D): D {
   const row = { ...d, grp: isId(d.grp) ? d.grp : "loose", col: isKey(d.col) ? d.col : "a0", ord: isKey(d.ord) ? d.ord : "a0", rows: Math.max(1, toSpot(d.rows)), fit: !!d.fit, min: !!d.min, lt: inTime(d.lt), ...shaped(d) };
   if (!row.shape && row.shape !== "") delete row.shape;
   // Until version 0.2.1 a file that was too large for the cloud was noted as if the cloud had it.
-  if (row.cloud && !row.cloud.rev) { row.refused = row.cloud.stamp; delete row.cloud; }
+  if (row.cloud && !row.cloud.rev && row.cloud.stamp) { row.refused = row.cloud.stamp; delete row.cloud; }
   return row;
 }
 

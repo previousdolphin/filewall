@@ -236,7 +236,6 @@ h1, h2, p { margin: 0; }
   .list .heads { display: flex; gap: calc(18 * var(--t)); height: calc(40 * var(--t)); } .list .heads button { height: calc(40 * var(--t)); } .list .heads .c-kind { display: none; }
   .list .gauge, .list .line { height: calc(52 * var(--t)); } .list.wordy .gauge, .list.wordy .line { height: calc(70 * var(--t)); }
   .chosen b span { display: none; } .chosen button { height: calc(40 * var(--t)); padding: 0 calc(10 * var(--t)); }
-  .choosing .notices { bottom: calc(72 * var(--t)); } .choosing.listing .notices { bottom: calc(104 * var(--t)); }
 }
 /* What can be done with several documents at once. */
 .chosen { position: absolute; left: 50%; bottom: max(calc(14 * var(--t)), env(safe-area-inset-bottom)); translate: -50% 0; z-index: 24; display: flex; align-items: center; gap: calc(2 * var(--t)); max-width: calc(100vw - 16px); padding: calc(4 * var(--t)); background: var(--bar); color: var(--ink); border: max(1px, var(--rule)) solid var(--hair); border-radius: var(--small); box-shadow: var(--shade); }
@@ -380,3 +379,10 @@ select { display: block; width: 100%; height: calc(38 * var(--t)); margin-top: c
 @media (max-width: 760px) { .bar .name.shared small, .bar .tell i, .bar:has(.tell) .add { display: none; } .bar .name.shared { flex: 0 1 auto; min-width: calc(64 * var(--t)); } .bar .tell { height: calc(32 * var(--t)); margin-right: calc(4 * var(--t)); } }
 .people { list-style: none; margin: 0 0 calc(12 * var(--t)); padding: 0; } .people button { display: block; width: 100%; padding: calc(8 * var(--t)) calc(10 * var(--t)); text-align: left; border: var(--rule) solid var(--hair); margin-top: calc(6 * var(--t)); } .people :is(b, small) { display: block; overflow-wrap: anywhere; } .people small { color: var(--soft); }
 .people button:hover { background: var(--tint); }
+/* Files that are in only one place, and suggestions that have been answered. */
+.panel :is(.copies, .answered) { border-top: var(--rule) solid var(--hair); margin-top: calc(18 * var(--t)); padding-top: calc(6 * var(--t)); }
+.lone, .past { list-style: none; margin: 0 0 calc(12 * var(--t)); padding: 0; } .lone { max-height: calc(320 * var(--t)); overflow-y: auto; }
+.lone li { display: flex; gap: calc(12 * var(--t)); align-items: center; justify-content: space-between; padding: calc(6 * var(--t)) 0; border-bottom: var(--rule) solid var(--hair); } .lone li > span { min-width: 0; } .lone :is(b, small) { display: block; overflow-wrap: anywhere; } .lone b { font-weight: 500; } .lone small { color: var(--soft); } .lone .link { flex: none; }
+.past li { padding: calc(8 * var(--t)) 0; border-bottom: var(--rule) solid var(--hair); overflow-wrap: anywhere; } .past b { font-weight: 600; } .panel .past .by { color: var(--soft); margin: calc(2 * var(--t)) 0; } .past .no { color: var(--red); }
+/* Beside the bar for the chosen ones there is only room for messages on a wide screen. */
+@media (max-width: 1300px) { .choosing .notices { bottom: calc(72 * var(--t)); } .choosing.listing .notices { bottom: calc(104 * var(--t)); } [data-bar=bottom] .choosing .notices { bottom: calc(var(--bar-h) + env(safe-area-inset-bottom) + calc(72 * var(--t))); } }

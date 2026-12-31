@@ -104,7 +104,7 @@ In PowerShell, set each of the three on a line of its own first, for example `$e
 2. Enter **Address of your cloud** and **Key**, and click **Start syncing**.
 3. Wait until it says "Everything is in the cloud."
 
-This copies every storage on the wall, and each becomes a wall of its own in the web app. If you add a storage later, choose **Stop syncing this wall**, which deletes nothing, and start again.
+This copies every storage on the wall, and each becomes a wall of its own in the web app. If you add a storage later, choose **Stop syncing this wall**, which deletes nothing, and start again. From then on the files are in two places, and [each copy is deleted by itself](storages.md#know-which-copy-counts).
 
 To get a wall onto another computer, choose **Bring one down from the cloud** on the first screen there, and pick an empty folder. If a wall is open there, that screen comes back once you [take its storages off](storages.md#take-a-storage-off-the-wall).
 
@@ -122,7 +122,7 @@ The web app can also open buckets and WebDAV servers where they are. Choose **Al
 
 ## Look up the key, or change it
 
-Whoever has the key can read, change and delete everything in this cloud, and in the buckets and servers you connected there. The log shows it only the first time. If you lose a phone, change it.
+Whoever has the key can read, change and delete everything in this cloud, and in the buckets and servers you connected there. What they delete stays on your computers, if those have version 0.3.1 or newer. What they change reaches them, with the version before kept. The log shows it only the first time. If you lose a phone, change it.
 
 | Where | To look it up | To change it |
 | --- | --- | --- |
@@ -171,6 +171,8 @@ Without Docker, stop the server and copy the folder `filewall-data`. To restore,
 The backup contains your documents and both keys, so keep it safe. For Cloudflare there is no backup command. Keep copies of `.wall-key` and `.lock-key`.
 
 ## Update
+
+Bring the cloud up to date first, then the app on each computer. Until a computer has version 0.3.1, the cloud doesn't count its copies, and what you delete on it stays in the cloud.
 
 Get the new source, then repeat the lines you started with. With Docker:
 

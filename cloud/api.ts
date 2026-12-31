@@ -1,7 +1,7 @@
 // What the web app and the desktop app ask a cloud wall for. It is the same wherever the wall runs: worker.ts puts it on
 // Cloudflare, server.ts on any other computer.
 import type { Left } from "../shared/find.ts";
-import type { Group, Lent, Meta } from "../shared/types.ts";
+import type { Group, Holding, Lent, Meta } from "../shared/types.ts";
 import type { Room } from "./room.ts";
 import { storages } from "./storages.ts";
 
@@ -20,7 +20,7 @@ export interface Host {
   /** Sends a request on, whose body is still arriving and has this length. Buckets want to know it beforehand. */
   pass(url: string, init: RequestInit & { body: ReadableStream }, size: number): Promise<Response>;
 }
-export type Question = "changes" | "meta" | "claim" | "sweep" | "swept" | "spare" | "commit" | "remove" | "versions" | "setName" | "unread" | "lend" | "looks" | "find" | "walls" | "noteWall" | "storages" | "storage" | "keepStorage" | "dropStorage";
+export type Question = "changes" | "meta" | "claim" | "sweep" | "swept" | "spare" | "commit" | "remove" | "holds" | "where" | "one" | "versions" | "setName" | "unread" | "lend" | "looks" | "find" | "walls" | "noteWall" | "storages" | "storage" | "keepStorage" | "dropStorage";
 
 const COOKIE = "wall", DAYS = 90, WALLS = "~walls", enc = new TextEncoder();
 /** Cloudflare refuses request bodies over 100 MB on most plans. The limit is the same everywhere, so that a wall can move. */
@@ -100,10 +100,21 @@ async function api(request: Request, url: URL, host: Host): Promise<Response> {
     return new Response(null, { status: 204 });
   }
   if (what === "ws") return request.headers.get("upgrade")?.toLowerCase() === "websocket" ? host.listen(request, wall) : fail(426, "Expected a WebSocket.");
-  if (what === "changes" && method === "GET") return Response.json(await host.ask(wall, "changes", Number(url.searchParams.get("since")) || 0, Math.min(20_000, Math.max(0, Math.floor(Number(url.searchParams.get("most"))) || 0)), url.searchParams.get("epoch") ?? ""));
+  if (what === "changes" && method === "GET") {
+    // Since version 0.3.1 the desktop app says that it knows of copies that are deleted one by one.
+    const old = bearer && url.searchParams.get("copies") !== "1" ? sender(request) : "";
+    return Response.json(await host.ask(wall, "changes", Number(url.searchParams.get("since")) || 0, Math.min(20_000, Math.max(0, Math.floor(Number(url.searchParams.get("most"))) || 0)), url.searchParams.get("epoch") ?? "", old));
+  }
   if (what === "meta" && method === "POST") {
     const { docs = [], groups = [] } = await said<{ docs?: Meta[]; groups?: Group[] }>();
     return Response.json({ seq: await host.ask(wall, "meta", docs, groups) });
+  }
+  if (what === "holds" && method === "POST") return Response.json(await host.ask(wall, "holds", await said<Holding>()));
+  if (what === "where" && method === "POST") {
+    const ids = (await said<{ ids?: string[] }>()).ids ?? [], w = await host.ask(wall, "where", ids);
+    // Of a few it is made certain that the contents really are there.
+    if (w.docs.length <= 20) for (const d of w.docs) if (!d.gone && !(await host.files.has(`${wall}/${d.hash}`))) { d.gone = true; d.kept = d.on.map((h) => [h, d.hash]); }
+    return Response.json(w);
   }
   if (what === "skims" && method === "GET") return Response.json(await host.ask(wall, "unread"));
   if (what === "skims" && method === "POST") { await host.ask(wall, "lend", await said<Lent[]>()); return new Response(null, { status: 204 }); }
@@ -124,9 +135,12 @@ async function api(request: Request, url: URL, host: Host): Promise<Response> {
   }
   if (what === "docs" && /^[A-Za-z0-9_-]{6,40}$/.test(parts[3] ?? "")) {
     const id = parts[3]!, base = Number(url.searchParams.get("base")) || 0;
-    const by = decodeURIComponent(request.headers.get("x-wall-by") ?? "").slice(0, 80) || "Someone";
+    const by = sender(request) || "Someone";
+    if (!parts[4] && method === "GET") { const d = await host.ask(wall, "one", id); return d ? Response.json(d) : fail(404, "There is no such document."); }
     if (parts[4] === "versions" && method === "GET") return Response.json(await host.ask(wall, "versions", id));
     if (method === "DELETE") {
+      // Until version 0.3.0 the desktop app passed every delete on. Here each copy is deleted by itself, so that one hears that there is nothing to do.
+      if (bearer && url.searchParams.get("there") !== "1") return fail(404, "There is no such document.");
       const r = await host.ask(wall, "remove", id, base, by);
       return r ? Response.json(r.doc, { status: r.ok ? 200 : 409 }) : fail(404, "There is no such document.");
     }
@@ -140,7 +154,7 @@ async function api(request: Request, url: URL, host: Host): Promise<Response> {
       for (let k = 0; !(claim = await host.ask(wall, "claim", hash)); k++) if (k < 3) await new Promise((ok) => setTimeout(ok, 700)); else return fail(425, "The cloud was just clearing away an old copy of the same contents. It is tried again in a moment.");
       if (!(await host.files.has(key))) { if (!(await host.files.put(key, size ? (request.body as ReadableStream | null) : null, hash))) return fail(400, "The upload was damaged on the way."); }
       else await request.body?.pipeTo(new WritableStream()); // it is there already, but hanging up in the middle would look like a failure
-      const r = await host.ask(wall, "commit", { id, base, hash, size, by, claim, at: dated, meta: meta ? (JSON.parse(decodeURIComponent(meta)) as Omit<Meta, "id">) : null });
+      const r = await host.ask(wall, "commit", { id, base, hash, size, by, claim, at: dated, back: url.searchParams.get("back") === "1", was: isHash(url.searchParams.get("was") ?? "") ? url.searchParams.get("was")! : undefined, meta: meta ? (JSON.parse(decodeURIComponent(meta)) as Omit<Meta, "id">) : null });
       if ("again" in r) return fail(425, "That took so long that it has to be sent once more. It is tried again in a moment.");
       return r.doc ? Response.json(r.doc, { status: r.ok ? 200 : 409 }) : fail(410, "The cloud doesn't know this document any more. It may have been emptied or put back from a backup.");
     }
@@ -148,6 +162,8 @@ async function api(request: Request, url: URL, host: Host): Promise<Response> {
   return fail(404, "Not found.");
 }
 
+/** The name of the computer that asks, if it has one. */
+const sender = (r: Request): string => { const by = r.headers.get("x-wall-by") ?? ""; try { return decodeURIComponent(by).slice(0, 80); } catch { return by.slice(0, 80); } };
 const isHash = (h: string) => /^[0-9a-f]{64}$/.test(h);
 const fail = (status: number, error: string) => Response.json({ error }, { status });
 /** What does the encryption in front of a server may not say so, but the browser does. */

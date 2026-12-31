@@ -103,7 +103,7 @@ FileWall keeps its notes in hidden folders called `.wall`. Whoever can open the 
 | `layout`, at the top of the storage | Your name if you gave one, your computer's name, how many documents you can open there, where they hang and when you moved them. Also the names of groups whose files have no folder in common. No file names |
 | `names`, beside the documents | What you called your groups |
 | `versions`, beside the documents | Earlier versions, with text that was taken out since |
-| `proposals`, beside the documents | Suggestions and the answers to them |
+| `proposals`, beside the documents | Suggestions and the answers to them, also the ones that were turned down |
 | `trash`, beside the documents | Deleted files, on storages without a trash of their own |
 
 If a file is shared with fewer people than its folder, everyone in the folder can still read its earlier versions. The search index stays on your computer, and goes to [your own cloud](server.md) if you have one.

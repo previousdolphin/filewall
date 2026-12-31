@@ -185,6 +185,11 @@ const calls: Record<string, (...a: never[]) => unknown> = {
   create: (rel: string, bytes: Uint8Array, spot: Spot | null, part?: string) => hub().create(rel, bytes, spot, part),
   patch: (docs: MetaPatch[], groups: GroupPatch[]) => hub().patch(docs, groups),
   remove: (ids: string[]) => hub().remove(ids),
+  others: (ids: string[]) => need().others(ids),
+  apart: () => now?.apart() ?? [],
+  bringBack: (part: string, ids: string[]) => need().syncOf(String(part)).bring(ids),
+  sendUp: (part: string, ids: string[]) => need().syncOf(String(part)).sendUp(ids),
+  deleteThere: (part: string, ids: string[], sure?: boolean) => need().syncOf(String(part)).deleteThere(ids, sure === true),
   versions: (id: string) => hub().versions(id),
   readVersion: (id: string, hash: string) => hub().readVersion(id, hash),
   confirmVanished: (part: string) => need().open.get(part)?.place.confirmVanished(),
@@ -261,7 +266,7 @@ const calls: Record<string, (...a: never[]) => unknown> = {
     await remember();
     return {};
   },
-  cloudOff: async (part?: string) => { const w = need(); for (const id of part ? [part] : [...w.open.keys()]) { delete settings.cloud[id]; const at = w.open.get(id)?.at.where; if (at) delete settings.cloud[at]; w.startSync(id); } await remember(); },
+  cloudOff: async (part?: string) => { const w = need(); for (const id of part ? [part] : [...w.open.keys()]) { delete settings.cloud[id]; const at = w.open.get(id)?.at.where; if (at) delete settings.cloud[at]; const told = await w.leave(id); w.startSync(id); if (!told) send({ type: "notice", text: "Syncing has stopped. The cloud couldn't be told, so for up to 30 days it still counts the copies on this computer." }); } await remember(); },
   openCloud: (part?: string) => { const w = need(), [id, o] = [...w.open].find(([k]) => !part || k === part) ?? [], c = id && o && cloudOf(o.place, o.at); if (c) void shell.openExternal(`${c.url}/#${id}`); },
   bringDown: async (id: string, name: string) => {
     if (!/^[a-z0-9]{8,40}$/.test(id) || !asked) return { error: "Ask for the list of walls first." };
@@ -288,6 +293,7 @@ const calls: Record<string, (...a: never[]) => unknown> = {
   mayChange: (id: string) => need().hub.of(String(id))?.mayChange(String(id)) ?? true,
   suggestions: () => ({ list: now?.proposals.list() ?? [], late: now?.proposals.late() ?? 0 }),
   suggestion: (id: string) => now!.proposals.show(String(id)),
+  answeredSuggestions: (doc?: string) => now?.proposals.settled(doc === undefined ? undefined : String(doc)).slice(0, 500) ?? [],
   answerSuggestion: (id: string, yes: boolean, which?: number[], sure?: boolean) => agents!.answer(String(id), yes === true, Array.isArray(which) ? which.map(Number) : undefined, sure === true),
   answered: (ask: number, value: unknown, wrong?: string) => { const a = asks.get(ask); if (wrong) a?.no(new Error(String(wrong))); else a?.ok(value); },
   flushed: (saved: boolean) => { flushed?.(saved === true); },
@@ -319,7 +325,7 @@ function menu(): void {
       say("Cloud…", "cloud"), line, { role: mac ? "close" : "quit" },
     ] },
     { label: "Edit", submenu: [say("Undo", "undo", "CmdOrCtrl+Z"), say("Redo", "redo", mac ? "Shift+Cmd+Z" : "Ctrl+Y"), line, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }, line, say("Find on Every Page", "find", "CmdOrCtrl+F"), say("Group", "group", "CmdOrCtrl+G")] },
-    { label: "View", submenu: [say("Wall or List", "list", "CmdOrCtrl+L"), line, say("Whole Wall", "whole", "CmdOrCtrl+0"), say("Actual Size", "actual", "CmdOrCtrl+1"), say("Zoom In", "in", "CmdOrCtrl+="), say("Zoom Out", "out", "CmdOrCtrl+-"), say("Zoom to an Area", "area"), line, say("Look…", "look"), say("Agents…", "agents"), line, { role: "togglefullscreen" }, ...(app.isPackaged ? [] : [{ role: "toggleDevTools" as const }, { role: "reload" as const }])] },
+    { label: "View", submenu: [say("Wall or List", "list", "CmdOrCtrl+L"), line, say("Whole Wall", "whole", "CmdOrCtrl+0"), say("Actual Size", "actual", "CmdOrCtrl+1"), say("Zoom In", "in", "CmdOrCtrl+="), say("Zoom Out", "out", "CmdOrCtrl+-"), say("Zoom to an Area", "area"), line, say("Look…", "look"), say("Agents…", "agents"), say("Suggestions…", "suggestions"), line, { role: "togglefullscreen" }, ...(app.isPackaged ? [] : [{ role: "toggleDevTools" as const }, { role: "reload" as const }])] },
     ...(mac ? [{ role: "windowMenu" as const }] : []),
     { role: "help", submenu: [say("Shortcuts", "help")] },
   ]));

@@ -45,6 +45,7 @@ export function AgentsPanel({ wall }: { wall: Wall }) {
         </section>
       </>}
       {wall.suggested.length > 0 && <section><h3>Waiting for you</h3><p>{wall.suggested.length === 1 ? "One change is suggested." : `${wall.suggested.length} changes are suggested.`}</p><div className="row"><button type="button" className="main" onClick={() => { wall.panel = { kind: "suggestions" }; wall.bump(); }}>Look at {wall.suggested.length === 1 ? "it" : "them"}</button></div></section>}
+      {!wall.suggested.length && (a.on || a.log.length > 0) && <section><h3>Suggestions</h3><p>Nothing is waiting. <button type="button" className="link" onClick={() => { wall.panel = { kind: "suggestions" }; wall.bump(); }}>See what you answered before</button></p></section>}
       {(a.on || a.log.length > 0) && <section>
         <h3>What they did</h3>
         {a.log.length ? <ol className="log">{a.log.map((e) => <li key={e.n}><span>{e.say}<small>{e.by}, {ago(e.at).replace(/^(Today|Yesterday)/, (s) => s.toLowerCase())}{e.undone ? ", undone" : ""}</small></span>{e.can && <button type="button" className="link" disabled={busy} aria-label={`Undo: ${e.say}`} onClick={() => say(desk.call("undoAgent", e.n))}>Undo</button>}</li>)}</ol> : <p>Nothing yet. Every change is listed here. Changes to files can be undone here, and changes to the wall with Undo on the wall.</p>}

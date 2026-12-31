@@ -105,6 +105,7 @@ test("a new file never replaces one, and the person can answer in the list while
   const a = await computer(dir, "Studio", () => new Promise((ok) => { go = ok; })), making = a.use("create_document", { path: "Box/Letters/New.md", text: "hello" });
   while (!a.all.list().length) await new Promise((r) => setTimeout(r, 5));
   await a.agents.answer(a.all.list()[0]!.id, true); const r = (await making).json; assert.equal(r.path, "Box/Letters/New.md"); assert.ok(r.change); assert.equal(await read(dir, "Letters/New.md"), "hello"); go(false);
+  assert.deepEqual(a.all.settled(a.id("Letters/New.md")).map((l) => l.docs), [[]], "the suggestion that made it is a part of its history");
   const again = a.use("create_document", { path: "Box/Letters/Two.md", text: "x" }); while (!a.all.list().length) await new Promise((q) => setTimeout(q, 5));
   await fs.writeFile(path.join(dir, "Letters/two.md"), "mine"); await a.look(); await assert.rejects(a.agents.answer(a.all.list()[0]!.id, true), /already/); assert.equal(await read(dir, "Letters/two.md"), "mine");
   go(false); assert.match((await again).text, /said no/); assert.equal(a.all.list().length, 0);

@@ -34,7 +34,7 @@ interface Answer { said: Said; at: number; device: string; ops: Map<number, Did>
 export type State = "ready" | "changed" | "misfit" | "already" | Said;
 /** One part of a suggestion, the way a person sees it. `lines` begin with "+ ", "- " or neither. */
 export interface Shown { n: number; do: Op["do"]; doc?: string; title: string; path: string; state: State; why?: string; /** It fits, but it would fit a second time as well. So it could be in there already, in other words. */ unsure?: boolean; lines: string[] }
-export interface Listed { id: string; part: string; by: string; agent: boolean; device: string; at: number; say: string; docs: string[]; parts: number; open: number; yes: number; no: number; undone: number; /** Parts about documents that can't be opened here, or that haven't arrived. */ hidden: number }
+export interface Listed { id: string; part: string; by: string; agent: boolean; device: string; at: number; say: string; docs: string[]; parts: number; open: number; yes: number; no: number; undone: number; /** Parts about documents that can't be opened here, or that haven't arrived. */ hidden: number; /** The newest answer to it: when, and on which device. */ last?: { at: number; device: string } }
 
 const DIR = "proposals", FORMAT = 1, OPS = 1000, LARGEST = 8_000_000, TEXT = 5_000_000, DAY = 86_400_000;
 /** Open ones in one storage. An agent that has lost its way shouldn't bury the rest. */
@@ -236,8 +236,12 @@ export class Proposals {
 
   /** Newest first. The ones that are settled come along if they are asked for. */
   list(settled = false): Listed[] {
-    return this.wholes().filter((k) => this.hub.held.has(k.part)).map((k) => ({ id: k.id, part: k.part, by: k.p.by, agent: k.p.agent, device: k.p.device, at: k.p.at, say: k.p.say, docs: [...new Set([...k.ops.values()].flatMap((o) => ("doc" in o ? [o.doc] : [])))], parts: k.ops.size, hidden: k.of - k.ops.size, ...this.sums(k) })).filter((l) => settled || l.open).sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : 1));
+    return this.wholes().filter((k) => this.hub.held.has(k.part)).map((k) => ({ id: k.id, part: k.part, by: k.p.by, agent: k.p.agent, device: k.p.device, at: k.p.at, say: k.p.say, docs: [...new Set([...k.ops.values()].flatMap((o) => ("doc" in o ? [o.doc] : [])))], parts: k.ops.size, hidden: k.of - k.ops.size, ...this.sums(k), ...lastOf(k) })).filter((l) => settled || l.open).sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : 1));
   }
+  /** The ones that have been answered, whatever the answer was. Nothing in here is ever thrown away. */
+  settled(doc?: string): Listed[] { return this.list(true).filter((l) => !l.open && (!doc || l.docs.includes(doc) || this.made(doc).has(l.id))); }
+  /** The suggestions that a document was made by. */
+  private made(doc: string): Set<string> { return new Set(this.wholes().filter((w) => w.files.some((k) => [...k.answers.values()].some((a) => [...a.ops.values()].some((d) => d.made === doc)))).map((w) => w.id)); }
   /** Where the documents it is about are, or were. */
   pathsOf(id: string): string[] { const k = this.get(id), place = this.place(k.part)!; return [...k.ops.values()].flatMap((o) => [o.path, ...(o.do === "move" ? [o.to] : []), ...("doc" in o ? [place.docs.get(o.doc)?.path ?? o.path] : [])]); }
 
@@ -296,7 +300,7 @@ export class Proposals {
         const next = fit(now.text, o.edits);
         ops.push(now.hash === o.after || inAlready(now.text, o.edits) ? { ...one, state: "already", lines } : next === null ? { ...one, state: "misfit", why: "The passage has changed since.", lines } : { ...one, state: now.hash === o.base ? "ready" : "changed", lines: around(linesOf(now.text, next)), ...(now.hash !== o.base && fit(next, o.edits) !== null ? { unsure: true } : {}) });
       } else if (o.do === "move") {
-        const lines = [`${path}  →  ${o.to}`];
+        const lines = [`${said ? o.path : path}  →  ${o.to}`];
         ops.push({ ...one, lines, ...(said ? { state: said } : !d ? { state: "misfit" as const, why: this.lost(k, o) } : d.path === o.to ? { state: "already" as const } : this.taken(k, o.to, leaving) ? { state: "misfit" as const, why: "Another file has that name now." } : { state: d.path === o.path ? "ready" as const : "changed" as const }) });
       } else {
         const lines = o.text.split("\n").map((l) => `+ ${l}`);
@@ -369,6 +373,7 @@ export class Proposals {
   }
 }
 
+const lastOf = (k: Whole): Pick<Listed, "last"> => { let last: Answer | undefined; for (const f of k.files) for (const a of f.answers.values()) if (!last || a.at > last.at) last = a; return last ? { last: { at: last.at, device: last.device } } : {}; };
 /** The same edit twice would say the same thing twice: "salt" to "sea salt" also fits a text that has it already. */
 const inAlready = (text: string, edits: Edit[]): boolean => edits.every(([find, put, n]) => put !== find && put.includes(find) && times(text, put) === n);
 /** Only the lines that change, each with the one before and after it that has words. */

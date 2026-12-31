@@ -1,9 +1,10 @@
 import type { Answer, Left } from "../../shared/find.ts";
+import type { Apart, Others } from "../../shared/copies.ts";
 import type { Part } from "../../shared/hub.ts";
 import type { Written } from "../../shared/place.ts";
 import type { Doc, Group, GroupPatch, MetaPatch, Place, Version } from "../../shared/types.ts";
 
-export type { Answer, Left, Part, Written };
+export type { Answer, Apart, Left, Others, Part, Written };
 export interface SyncState { state: "off" | "ok" | "busy" | "offline" | "refused"; pending: number; at: number; error?: string; url?: string }
 export interface WallInfo { id: string; name: string; parts: Part[]; docs: Doc[]; groups: Group[] }
 /** What is known about a document without drawing it: how long it is, and roughly what its first page looks like. */
@@ -19,6 +20,7 @@ export type StoreEvent =
   | { type: "sync"; sync: SyncState; part?: string }
   | { type: "notice"; text: string; tone?: "calm" | "warn" }
   | { type: "vanished"; part: string; ids: string[] }
+  | { type: "apart"; part: string; ids: string[]; names: string[]; lost: string[]; none: string[]; cloud: "sure" | "unsure" | "off" }
   /** An agent wants something from the window. The answer goes back with the same number. */
   | { type: "ask"; ask: number; what: "where" | "show" | "group" | "layout" | "shape" | "puzzle" | "look" | "allow" | "save" | "never mind"; by: string; data: unknown }
   /** Who is connected, or what they may do, has changed. */
@@ -43,6 +45,17 @@ export interface StorageDesk {
   show?(id: string): void;
 }
 
+/** Files of which one copy was let go of. */
+export interface ApartDesk {
+  list(): Promise<Apart[]>;
+  /** Onto this computer again. Answers with the names of those that aren't there any more. */
+  bringBack(part: string, ids: string[]): Promise<string[]>;
+  /** To the cloud again. */
+  sendUp(part: string, ids: string[]): Promise<void>;
+  /** Deletes the cloud's copy. The ones that are nowhere else stay and are the answer, unless somebody is `sure`. */
+  deleteThere(part: string, ids: string[], sure?: boolean): Promise<string[]>;
+}
+
 /** Where the wall's documents live. The desktop app and the web app each bring their own. */
 export interface Store {
   readonly kind: "desktop" | "web";
@@ -54,6 +67,10 @@ export interface Store {
   create(path: string, bytes: Uint8Array, place: Place | null, part?: string, at?: number): Promise<Doc>;
   patch(docs: MetaPatch[], groups: GroupPatch[]): Promise<void>;
   remove(ids: string[]): Promise<void>;
+  /** Before something is deleted: whether there is another copy of it. Only for a wall that is on computers and in a cloud. */
+  others?(ids: string[]): Promise<Others>;
+  /** What is only in the cloud or only on this computer, and what can be done about that. */
+  readonly apart?: ApartDesk;
   versions(id: string): Promise<Version[]>;
   readVersion(id: string, hash: string): Promise<Uint8Array>;
   /** Searches the documents that have been read, drawn or not. */

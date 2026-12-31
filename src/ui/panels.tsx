@@ -10,7 +10,8 @@ import { mac } from "./bits.tsx";
 import { setWheelIs, type WheelIs, wheelIs } from "./hands.ts";
 import { Icon } from "./icons.tsx";
 import { AgentsPanel } from "./agents.tsx";
-import { SuggestionsPanel } from "./suggestions.tsx";
+import { Copies } from "./copies.tsx";
+import { AnsweredFor, SuggestionsPanel } from "./suggestions.tsx";
 import { InsightsPanel } from "./insights.tsx";
 import { LookPanel } from "./looks.tsx";
 import { ShapePanel } from "./shapes.tsx";
@@ -72,6 +73,7 @@ function Versions({ wall, id }: { wall: Wall; id: string }) {
           <button type="button" className="main" onClick={() => void back()}>Put this version back</button>
         </div>
       )}
+      <AnsweredFor wall={wall} id={id} />
     </>
   );
 }
@@ -88,7 +90,8 @@ function Cloud({ wall }: { wall: Wall }) {
         <button type="button" className="main" onClick={() => wall.store.syncNow()}>Sync now</button>
         {desk && <button type="button" onClick={() => void desk.call("cloudOff")}>Stop syncing this wall</button>}
       </div>
-      {desk && <p className="fine">Stopping leaves every file where it is, here and in the cloud.</p>}
+      {desk && <p className="fine">Deleting a file on this computer leaves the cloud’s copy alone, and the other way round. Stopping leaves every file where it is, here and in the cloud.</p>}
+      <Copies wall={wall} />
     </>
   );
   const go = async (e: React.FormEvent) => {
@@ -97,8 +100,10 @@ function Cloud({ wall }: { wall: Wall }) {
     setBusy(false);
     if (r.error) setWrong(r.error);
   };
+  const left = [...wall.parts.values()].filter((p) => p.apart && p.cloud);
   return (
     <form onSubmit={(e) => void go(e)}>
+      {left.map((p) => <p key={p.id} className="fine">{p.apart!.toLocaleString()} {p.apart === 1 ? "file" : "files"} from {p.name} {p.apart === 1 ? "is" : "are"} only in the cloud you used before, at {p.cloud!.replace(/^https?:\/\//, "")}. Start syncing with it again to bring {p.apart === 1 ? "it" : "them"} back.</p>)}
       <p>Keep this wall in the cloud as well, and it opens in any browser and on your other computers. Your files stay where they are either way.</p>
       <label>Address of your cloud<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="wall.example.com" autoCapitalize="off" spellCheck={false} required /></label>
       <label>Key<input type="password" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" required /></label>
