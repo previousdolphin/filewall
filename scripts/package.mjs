@@ -8,7 +8,7 @@ import { fuse, programOf } from "./fuses.mjs";
 
 const { version } = JSON.parse(readFileSync("package.json", "utf8")), [platform = process.platform, arch = process.arch] = process.argv.slice(2);
 const [out] = await packager({
-  dir: ".", out: "app", name: "FileWall", platform, arch, overwrite: true, asar: true, prune: false, appVersion: version, icon: "scripts/icon", appBundleId: "local.filewall", appCategoryType: "public.app-category.productivity",
+  dir: ".", out: "app", name: "FileWall", platform, arch, overwrite: true, asar: true, prune: false, appVersion: version, icon: "scripts/icon", appBundleId: "now.placeright.filewall", appCategoryType: "public.app-category.productivity",
   // What a Mac says when it asks whether the app may look into these places.
   extendInfo: Object.fromEntries(["DocumentsFolder", "DesktopFolder", "DownloadsFolder", "RemovableVolumes", "NetworkVolumes", "FileProviderDomain"].map((k) => [`NS${k}UsageDescription`, "FileWall shows the documents in here, each in its own formatting. They stay where they are."])),
   // What the app and its parts may be used for, where people can find and read it.
