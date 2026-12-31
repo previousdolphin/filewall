@@ -73,7 +73,7 @@ export function SharePanel({ wall }: { wall: Wall }) {
         <label>Your name, for the others<input value={by} onChange={(e) => setBy(e.target.value)} maxLength={60} autoComplete="name" /></label>
         <label>A note about it<textarea className="short" value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} placeholder="Optional" /></label>
         <h3>Who sees what</h3>
-        <ul className="plain"><li>People see the documents they can open anyway. This changes nobody’s access.</li><li>In place of the others there is an empty outline.</li><li>Whoever can open the view can read its name, its note, your name, its rule, the names of its groups and how many documents it holds.</li><li>Whoever can change files in {called(at)} can change the view for everyone.</li></ul>
+        <ul className="plain"><li>People see the documents they can open anyway. This changes nobody’s access.</li><li>{live ? "The others are missing for them, without a word about it." : "In place of the others there is an empty outline."}</li><li>Whoever can open the view can read its name, its note, your name, its rule, the names of its groups and how many documents it holds.</li><li>Whoever can change files in {called(at)} can change the view for everyone.</li></ul>
         {!live && out > 0 && <p>{some(out, "document")} of these {out === 1 ? "is" : "are"} outside of {called(at)}, so some people may not see {out === 1 ? "it" : "them"}.</p>}
         {!live && <label className="switch"><input type="checkbox" checked={names} onChange={(e) => setNames(e.target.checked)} />Names on the empty places</label>}
         {names && !live && <p className="fine">Then everyone who can open the view, now or later, can read the names of all its documents.</p>}

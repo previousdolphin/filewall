@@ -18,7 +18,7 @@ export function RuleList({ now }: { now: Theme }) {
   return (
     <section className="rules">
       <h3>What becomes of which files</h3>
-      <p className="fine">The first rule that fits wins. What you set by hand on the wall stays as it is.</p>
+      <p className="fine">Rules count from the top, and each part comes from the first one that says something about it. What you set by hand on the wall stays as it is.</p>
       <ol>{rules.map((r, i) => {
         const m = /^(ends|in|named)\s+([^,]*)$/i.exec(r.when), kind = r.when === "all" || Object.hasOwn(SORTS, r.when) ? r.when : m ? m[1]!.toLowerCase() : "own", as = r.as && r.as !== "plain" ? partsOf(r.as) : null, thing = !!as && Object.hasOwn(THINGS, as.kind);
         return (

@@ -18,11 +18,13 @@ export interface Dress extends Partial<Omit<Stretch, "html">> { notes?: Map<stri
 
 const clean = (html: string) => DOMPurify.sanitize(html, { FORBID_TAGS: ["style", "form", "input", "iframe", "video", "audio", "link", "meta"], FORBID_ATTR: ["class", "id"], ADD_ATTR: ["data-turn", "data-keep"] });
 /** For HTML that was made here out of another format. It keeps its inline styling. */
-export const setHtml = (html: string, kind: Flow, dress?: Dress): Promise<Page[]> => flowPages(clean(html), kind, false, dress);
+export const setHtml = (html: string, kind: Flow, dress?: Dress, more = false): Promise<Page[]> => flowPages(clean(html), kind, more, dress);
 /** A document in several stretches, each with sheets of its own. */
 export async function setParts(parts: Stretch[], notes?: Map<string, string>): Promise<Page[]> {
   const out: Page[] = [];
-  for (const p of parts) if (out.length < MOST) out.push(...(await flowPages(clean(p.html), "doc", false, { ...p, notes, before: out.length })));
+  let left = 0;
+  for (const p of parts) if (out.length < MOST) out.push(...(await flowPages(clean(p.html), "doc", false, { ...p, notes, before: out.length }))); else left++;
+  if (left) { const end = out.at(-1)!; end.html = end.html.replace(/^<div class="(flow [^"]*?)(?: goes-on)?"/, '<div class="$1 goes-on"'); }
   for (const p of out) if (p.html.includes('data-page="all"')) p.html = p.html.replace(/(<span data-page="all">)[^<]*/g, `$1${out.length}`);
   return out;
 }

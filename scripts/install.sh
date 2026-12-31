@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs FileWall on a Mac or on Linux. Read it first if you like: it downloads one file, checks it, and puts it in place.
+# Installs FileWall on a Mac or on Linux. Read it first if you like: it downloads the app and a list of checksums, compares the two, and puts the app in place.
 #   curl -fsSL https://filewall.placeright.now/install.sh | sh
 set -eu
 
@@ -10,6 +10,8 @@ from="${FILEWALL_FROM:-https://github.com/filewall-app/filewall/releases/downloa
 main() {
 say() { printf '%s\n' "$*"; }
 stop() { printf '%s\n' "$*" >&2; exit 1; }
+# Is this program open? The helper that an agent talks to doesn't count.
+running() { ps -Ao args= | awk -v a="$1" 'index($0, a) == 1 && !/--mcp/ { found = 1 } END { exit !found }'; }
 
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) file="FileWall-$version-mac-apple-silicon.zip" ;;
@@ -38,7 +40,7 @@ if [ "$(uname -s)" = Darwin ]; then
   to="${FILEWALL_TO:-$to}"
   ditto -x -k "$work/$file" "$work/new"
   codesign --verify --deep --strict "$work/new/FileWall.app" || stop "The app is damaged, so nothing was installed."
-  if pgrep -f "$to/FileWall.app/Contents/MacOS/FileWall" >/dev/null 2>&1; then stop "FileWall is open. Close it, then run this again."; fi
+  if running "$to/FileWall.app/Contents/MacOS/FileWall"; then stop "FileWall is open. Close it, then run this again."; fi
   # The old one stays until the new one is in place.
   [ ! -e "$to/FileWall.app" ] || mv "$to/FileWall.app" "$work/old.app"
   mv "$work/new/FileWall.app" "$to/FileWall.app" || { [ ! -e "$work/old.app" ] || mv "$work/old.app" "$to/FileWall.app"; stop "FileWall couldn't be put into $to."; }
@@ -46,6 +48,7 @@ if [ "$(uname -s)" = Darwin ]; then
 else
   to="${FILEWALL_TO:-$HOME/.local/share}"; mkdir -p "$to" "$HOME/.local/bin"
   tar -xzf "$work/$file" -C "$work"
+  if running "$to/FileWall/FileWall"; then stop "FileWall is open. Close it, then run this again."; fi
   [ ! -e "$to/FileWall" ] || mv "$to/FileWall" "$work/old"
   mv "$work/FileWall" "$to/FileWall"
   ln -sf "$to/FileWall/FileWall" "$HOME/.local/bin/filewall"

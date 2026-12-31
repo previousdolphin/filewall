@@ -186,7 +186,7 @@ export const LOOKS: Record<string, Theme> = {
 
 /** The names CSS can count on. They stay the same from one version to the next. */
 export const PLACES: Record<string, string> = {
-  ".board": "the ground", ".win": "a page or a stack of pages", ".strip": "the strip with its title", ".title": "the title", ".label": "names of groups and folders, on the ground",
+  ".board": "the ground", ".win": "a page or a stack of pages", ".strip": "the strip with its title", ".title": "the title", ".label": "names of groups and folders, on the ground", ".label .group": "the name of a group",
   ".bar": "the bar", ".bar .name": "the wall's name", ".bar .add": "the Add button", ".find": "the search box", ".results": "what was found", ".zoom": "the zoom buttons", ".menu": "menus", ".panel": "the panel at the side", ".notices > div": "messages", ".minimap": "the small map",
 };
 /** Everything a model needs to know to make a look, on its own page. */
@@ -206,7 +206,7 @@ ${Object.entries(COLOURS).map(([k, v]) => `- ${k}: ${v}`).join("\n")}
 A look can also be a whole setup, made for one kind of work or one part of a life. "rules" say what becomes of which documents, up to ${MOST_RULES} of them:
 "rules": [{ "when": "in Contracts, pdf", "closed": "box", "behind": "leather" }, { "when": "pictures", "as": "frame", "behind": "plaster" }, { "when": "media", "as": "case", "behind": "shop", "closed": "spines" }, { "when": "writing", "as": "book", "near": "page" }]
 - when: all, ${Object.keys(SORTS).join(", ")}, ends mp4 mkv, in Folder, named word. A comma means both. "not" before one means the opposite. The first rule that fits wins, for each part on its own.
-- as: a shape, "plain" for an ordinary page, or a thing: ${Object.keys(THINGS).join(", ")}, with gloss, matte, satin or metal behind it if you like.
+- as: a shape, "plain" for an ordinary page, or a thing: ${Object.keys(THINGS).join(", ")}, with gloss, matte, satin, metal or foil behind it if you like.
 - near: "page" turns a thing into its page when the person comes close.
 - behind: what stands behind the area: none, ${Object.keys(SETS).join(", ")}.
 - closed: what the area looks like when it is folded up: ${Object.entries(CLOSED).map(([k, c]) => `${k} (${c.about})`).join(", ")}, or a thing.

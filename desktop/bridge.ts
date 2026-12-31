@@ -20,7 +20,7 @@ export function meeting(data: string): string {
 }
 export const keyFile = (data: string) => path.join(data, "agents.key");
 
-const CLOSED = "FileWall isn't open on this computer. Ask the person to open it, then try again.";
+const CLOSED = "FileWall isn't open on this computer, or doesn't let agents in. Ask the person to open it and to look under Agents, then try again.";
 
 export function bridge(data: string, wasm: string, version: string, input: NodeJS.ReadableStream = process.stdin, output: NodeJS.WritableStream = process.stdout): Promise<void> {
   const module = new WebAssembly.Module(readFileSync(wasm)), open = () => Gate.open(module, setup(version), level), waiting = new Set<number>();

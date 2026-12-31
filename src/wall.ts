@@ -306,13 +306,13 @@ export class Wall {
 
   private hear(e: StoreEvent): void {
     if (this.asleep && e.type === "ask") return;
-    if (e.type === "ask" && ["where", "show", "group", "layout", "shape", "puzzle", "dress"].includes(e.what)) {
+    if (e.type === "ask" && ["where", "show", "free", "group", "layout", "shape", "puzzle", "dress"].includes(e.what)) {
       const { bridge } = this.store as DesktopStore;
       try { void bridge.call("answered", e.ask, this.forAgent(e.what, e.data)); } catch (x) { void bridge.call("answered", e.ask, null, x instanceof Error ? x.message : String(x)); }
       return;
     }
     if (e.type === "ask" && e.what === "save") { void this.flush().catch(() => false).then((ok) => (this.store as DesktopStore).bridge.call("answered", e.ask, ok)); return; }
-    if (e.type === "did") { this.say(`${e.by}: ${e.say}`, "calm", e.can ? { label: "Undo", run: () => void (this.store as DesktopStore).bridge.call("undoAgent", e.n).then((t) => this.say(String(t)), (x) => this.say(x instanceof Error ? x.message : String(x), "warn")) } : /^(Put|Changed)/.test(e.say) ? { label: "Undo", run: () => this.undo() } : undefined); return; }
+    if (e.type === "did") { this.say(`${e.by}: ${e.say}`, "calm", e.can ? { label: "Undo", run: () => void (this.store as DesktopStore).bridge.call("undoAgent", e.n).then((t) => this.say(String(t)), (x) => this.say(x instanceof Error ? x.message : String(x), "warn")) } : /^(Put|Changed|Took|Closed)/.test(e.say) ? { label: "Undo", run: () => this.undo() } : undefined); return; }
     if (this.asleep && !["rows", "part", "parts", "read", "sync"].includes(e.type)) return;
     if (e.type === "suggestions" || e.type === "parts") void this.askSuggested();
     if (e.type === "rows" || e.type === "parts") this.changed(e.type === "parts" || e.docs.some((d) => { const was = this.docs.get(d.id); return !was || !!d.gone || was.path !== d.path || was.part !== d.part || was.shut !== d.shut; }));
@@ -688,7 +688,8 @@ export class Wall {
 
   /** What an agent may ask of the window. The desktop app has checked by then that it is allowed. */
   forAgent(what: string, data: unknown): unknown {
-    if (this.viewed && ["dress", "shape", "puzzle", "group"].includes(what)) throw new Error("The person is looking at the wall another way right now. Ask them to go back to their own order first.");
+    if (this.viewed && ["free", "dress", "shape", "puzzle", "group"].includes(what)) throw new Error("The person is looking at the wall another way right now. Ask them to go back to their own order first.");
+    if (what === "free") return true;
     if (what === "where") { const seen: string[] = []; this.l.inside(this.camera.seen(), (id) => { seen.push(id); }); return { seen: seen.length > 60 ? [] : this.inOrder(seen), selected: this.inOrder(this.sel), open: this.open?.id ?? null }; }
     if (what === "show") { const id = String(data); this.reach(id); const r = this.l.rect(id); if (!r) throw new Error("That document isn't in this view."); this.sel = new Set([id]); this.zoomTo(r); this.bump(); return true; }
     if (what === "layout") return (data as string[]).flatMap((id) => { const r = this.l.rect(id), d = this.docs.get(id); return r && d ? [{ id, title: titleOf(d.path), x: r.x, y: Math.round(r.y), w: r.w, h: Math.round(r.h), ...(d.shape ? { shape: d.shape } : {}) }] : []; });
@@ -721,8 +722,10 @@ export class Wall {
     const d = this.docs.get(id);
     this.renaming = null;
     this.bump();
-    if (!d || d.shut || !name.trim() || name.trim() === titleOf(d.path)) return;
-    this.change({ docs: [{ id, path: join(dirOf(d.path), `${name.trim()}${extOf(d.path) ? `.${extOf(d.path)}` : ""}`) }], groups: [] });
+    // A slash in a name would be a new folder, and the file would move into it.
+    const called = name.trim().replace(/[/\\]/g, "-");
+    if (!d || d.shut || !called || called === titleOf(d.path)) return;
+    this.change({ docs: [{ id, path: join(dirOf(d.path), `${called}${extOf(d.path) ? `.${extOf(d.path)}` : ""}`) }], groups: [] });
   }
 
   async remove(ids: string[]): Promise<void> {

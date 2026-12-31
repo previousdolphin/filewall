@@ -2,7 +2,7 @@
 // the pictures and charts that lie on them.
 import { allAtoms, atomsIn, type Atom, blipOf, props } from "./blips.ts";
 import { Box } from "./ole.ts";
-import { type Anchored, type Cell, COLS, hang, ROWS, show, type Table } from "./sheets.ts";
+import { type Anchored, type Cell, COLS, hang, ROWS, SHEETS, show, type Table } from "./sheets.ts";
 
 const wide = new TextDecoder("utf-16le"), ansi = new TextDecoder("windows-1252");
 /** The first colours of the palette, when a file doesn't bring its own. */
@@ -49,7 +49,7 @@ export function readXls(bytes: Uint8Array): Table[] {
   for (const a of allAtoms(store, { at: 0, end: store.length })) if (a.type === 0xf007) blips.push(a);
   const out: Table[] = [];
   let whole = false;
-  for (const s of sheets.slice(0, 20)) {
+  for (const s of sheets.slice(0, SHEETS)) {
     if (s.chart) { const r = next(s.at), made = r && chartIn(r); if (made?.[0]) out.push({ name: s.name, widths: Array<number>(12).fill(76), rows: Array.from({ length: 30 }, () => ({ h: 20, cells: [] })), bare: true, art: [{ x: 0, y: 0, w: 912, h: 600, chart: made[0] }] }); continue; }
     const t: Table = { name: s.name, widths: [], rows: [], ...(fonts[0]?.font ? { font: fonts[0].font } : {}) }, cells = new Map<number, (Cell | undefined)[]>(), heights = new Map<number, number>(), hidden = new Set<number>(), widths = new Map<number, number>(), merged: [number, number, number, number][] = [];
     const lying: Anchored[] = [], values = new Map<number, string>();
@@ -115,6 +115,7 @@ export function readXls(bytes: Uint8Array): Table[] {
   for (const t of out) if (t.art) t.art = t.art.map((a) => (a.chart ? { ...a, chart: jobs[Number(a.chart)]!() } : a)).filter((a) => a.chart !== "");
   const some = out.filter((t) => t.art?.length || t.rows.some((r) => r.cells.length));
   if (!some.length && !whole) throw new Error("It may be damaged.");
+  if (some.length && sheets.length > SHEETS) some.at(-1)!.rest = sheets.length - SHEETS;
   return some;
 
   /** Reads a chart, and gives the number of the job that writes it the way newer files do. Also says where it ends. */

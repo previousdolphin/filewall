@@ -21,7 +21,7 @@ export function ways(p: Program): Way[] {
   const c = command(p), env = Object.entries(c.env ?? {});
   return [
     { id: "claude", name: "Claude", there: existsSync(config()), done: told },
-    { id: "claude-code", name: "Claude Code", there: true, done: false, text: ["claude", "mcp", "add", "--scope", "user", "filewall", ...env.flatMap(([k, v]) => ["--env", `${k}=${v}`]), "--", c.command, ...c.args].map(word).join(" "), how: "Paste this into a terminal once." },
+    { id: "claude-code", name: "Claude Code", there: true, done: false, text: ["claude", "mcp", "add", "--scope", "user", "filewall", ...env.flatMap(([k, v]) => ["--env", `${k}=${v}`]), "--", c.command, ...c.args].map(word).join(" "), how: win32 ? "Paste this into the Command Prompt once." : "Paste this into a terminal once." },
     { id: "others", name: "Others", there: true, done: false, text: JSON.stringify({ mcpServers: { filewall: c } }, null, 2), how: "Paste this where your agent keeps its MCP servers." },
   ];
 }

@@ -170,7 +170,9 @@ test("a long document unfolds into a sheet of pages, and a click deep inside it 
 
 test("renaming a window renames the file; renaming the file renames the window", async () => {
   await win(p, "Cast").locator(".title").dblclick(); await p.waitForSelector(".rename"); await p.keyboard.press(KEYS("a")); await p.keyboard.type("People"); await p.keyboard.press("Enter"); await until("the file to be renamed", () => existsSync(join(root, "People.docx")));
-  renameSync(join(root, "People.docx"), join(root, "Cast list.docx")); await until("the window to follow", () => win(p, "Cast list").count()); assert.equal(await win(p, "People").count(), 0);
+  // A slash in a name is no new folder.
+  await win(p, "People").locator(".title").dblclick(); await p.waitForSelector(".rename"); await p.keyboard.press(KEYS("a")); await p.keyboard.type("Cast 3/14"); await p.keyboard.press("Enter"); await until("the slash to become a dash", () => existsSync(join(root, "Cast 3-14.docx"))); assert.ok(!existsSync(join(root, "Cast 3")));
+  renameSync(join(root, "Cast 3-14.docx"), join(root, "Cast list.docx")); await until("the window to follow", () => win(p, "Cast list").count()); assert.equal(await win(p, "Cast 3-14").count(), 0);
 });
 
 test("find lights up every page a name is on", async () => {

@@ -1,7 +1,7 @@
 // Spreadsheets from LibreOffice. They carry every value the way it is shown, so only the looks have to be worked out.
 import { kindOf } from "./blips.ts";
 import { odfChart } from "./odf-chart.ts";
-import { type Anchored, type Cell, COLS, hang, ROWS, type Table } from "./sheets.ts";
+import { type Anchored, type Cell, COLS, hang, ROWS, SHEETS, type Table } from "./sheets.ts";
 import { tree, type Twig, twigs, words } from "./tree.ts";
 import type { Zip } from "./zip.ts";
 
@@ -48,7 +48,8 @@ export async function readOds(content: string, shared: string, zip: Zip | null):
   // ── Sheet by sheet ──
   const out: Table[] = [];
   for (const [, head, body] of content.matchAll(/<table:table(?=[\s>])([^>]*)>([\s\S]*?)<\/table:table>/g)) {
-    if (prop(at(head!, "table:style-name"), "table:display") === "false" || out.length >= 20) continue;
+    if (prop(at(head!, "table:style-name"), "table:display") === "false") continue;
+    if (out.length >= SHEETS) { out[SHEETS - 1]!.rest = (out[SHEETS - 1]!.rest ?? 0) + 1; continue; }
     const t: Table = { name: plain(at(head!, "table:name") ?? ""), widths: [], rows: [], ...(lookOf("Default").font ? { font: lookOf("Default").font! } : {}) }, widths: number[] = [], defaults: string[] = [], values = new Map<number, string>(), rowAt = new Map<number, number>(), hangs: [Twig, number, number][] = [];
     if (drawn) raws.set(t.name, values); if (bare.has(t.name)) t.bare = true;
     for (const [, c] of body!.matchAll(/<table:table-column(?=[\s/>])([^>]*)>/g)) { const w = len(prop(at(c!, "table:style-name"), "style:column-width")) || 85; for (let i = Math.min(COLS, Number(at(c!, "table:number-columns-repeated") ?? 1)); i > 0 && widths.length < COLS; i--) { widths.push(/visibility="(collapse|filter)"/.test(c!) ? 0 : Math.round(w)); defaults.push(at(c!, "table:default-cell-style-name") ?? "Default"); } }

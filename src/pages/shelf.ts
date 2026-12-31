@@ -14,7 +14,7 @@ import { bitmap, pictureType } from "./thumbs.ts";
 
 export interface Still { key: string; kind: Kind; pages: Page[]; looks: [string, string][]; fonts: string[]; error?: string; /** Only the page that was waited for is there; the others are on their way. */ part?: boolean; /** The file goes on after the last page. */ more?: boolean }
 
-const VERSION = 7;
+const VERSION = 8;
 /** How many documents' pages are kept on this computer. */
 const KEPT = 4000;
 interface Job { id: string; key: string; path: string; read: () => Promise<Uint8Array>; /** What the computer itself makes of it, for pictures that a browser can't read, like the ones from an iPhone. */ picture?: () => Promise<string>; /** The page someone is waiting to see. */ page?: number }
@@ -178,7 +178,7 @@ async function work(): Promise<void> {
         s.pages = [{ w: w * fit, h: h * fit, html: "", text: "", image: blob }];
       } else if (kind === "html") s.pages = await webPages(readText(bytes).text);
       else s.pages = await (await import("./office-pages.ts")).officePages(job.path, kind, bytes);
-      if (/^<div class="(?:flow [^"]*goes-on"|cells leaf" data-more)/.test(s.pages.at(-1)?.html ?? "")) s.more = true;
+      if (/^<div class="(?:flow [^"]*goes-on"|cells leaf(?: bare)?" data-more)/.test(s.pages.at(-1)?.html ?? "")) s.more = true;
       void put("stills", job.key, s);
     } catch (e) {
       const { name = "", message = String(e) } = e as Error;

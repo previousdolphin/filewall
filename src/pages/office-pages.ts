@@ -28,7 +28,7 @@ export async function officePages(path: string, kind: Kind, bytes: Uint8Array): 
   if (kind === "iwork") return iworkPages(await readAway("iwork", path, bytes));
   if (kind === "doc") return oldWord(await readAway("doc", path, bytes));
   if (kind === "odt") return odtPages(bytes, picture);
-  if (kind === "epub") return setHtml(await epubHtml(new Zip(bytes)), "book");
+  if (kind === "epub") { const { html, more } = await epubHtml(new Zip(bytes)); return setHtml(html, "book", undefined, more); }
   if (kind === "slides") return isOle(bytes) ? oldSlidePages(await readAway("ppt", path, bytes)) : /^(f?od|ot)[pg]$/.test(extOf(path)) ? odpPages(bytes, picture) : slidePages(new Zip(bytes));
   if (kind === "sheet") return tablePages(await readAway("sheet", path, bytes));
   throw new Error("Nobody here draws that.");
@@ -76,17 +76,18 @@ export function wordArt(bytes: Uint8Array): (id: string, w: number, h: number) =
 
 // ── E-books ─────────────────────────────────────────────────────────────────
 
-async function epubHtml(zip: Zip): Promise<string> {
+async function epubHtml(zip: Zip): Promise<{ html: string; more: boolean }> {
   const opf = attr(first(parse(await zip.text("META-INF/container.xml")), "rootfile"), "full-path") ?? zip.names.find((n) => n.endsWith(".opf"));
   if (!opf) throw new Error("It isn't a complete book.");
   if (zip.has("META-INF/rights.xml") || /EncryptedData[\s\S]*(?:xhtml|html)/i.test(await zip.text("META-INF/encryption.xml"))) throw new Error("It is locked by the shop it came from.");
   const book = parse(await zip.text(opf)), items = new Map(all(book, "item").map((i) => [attr(i, "id") ?? "", { href: beside(opf, decodeURIComponent(attr(i, "href") ?? "")), props: attr(i, "properties") ?? "" }]));
-  let html = "", size = 0;
+  let html = "", size = 0, more = false;
   const cover = [...items.values()].find((i) => i.props.includes("cover-image"))?.href ?? items.get(attr(all(book, "meta").find((m) => attr(m, "name") === "cover"), "content") ?? "")?.href, front = cover && (await picture(zip, cover));
   if (front) html += `<p style="text-align:center"><img src="${front}" style="max-height:850px"></p>`;
   for (const ref of all(book, "itemref")) {
     const href = items.get(attr(ref, "idref") ?? "")?.href;
-    if (!href || size > 900_000) continue;
+    if (!href) continue;
+    if (size > 900_000) { more = true; break; }
     const page = new DOMParser().parseFromString(await zip.text(href), "text/html");
     for (const s of page.querySelectorAll("script, style, link")) s.remove();
     for (const i of page.querySelectorAll("img, image")) { const src = i.getAttribute("src") ?? i.getAttribute("xlink:href") ?? "", name = beside(href, decodeURIComponent(src)), data = name === cover ? null : await picture(zip, name); if (data) { const im = page.createElement("img"); im.src = data; (i.closest("svg") ?? i).replaceWith(im); } else (i.closest("svg") ?? i).remove(); }
@@ -99,5 +100,5 @@ async function epubHtml(zip: Zip): Promise<string> {
     if (html && start) start.setAttribute("data-turn", "");
     html += body.innerHTML; size += body.innerHTML.length;
   }
-  return html;
+  return { html, more };
 }

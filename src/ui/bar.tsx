@@ -60,7 +60,7 @@ function viewItems(wall: Wall): Item[] {
   const views = wall.views();
   return [
     { label: "What’s here", run: () => { wall.panel = { kind: "insights" }; wall.bump(); } }, "line",
-    ...(["folder", "date", "kind"] as const).map((by): Item => ({ label: by === "folder" ? "By folder, the way you left it" : by === "date" ? "By date, newest first" : BY[by], on: v.by === by && !v.pick, run: () => wall.turnTo({ by, ...(by === "folder" ? { pick: null } : {}) }) })),
+    ...(["folder", "date", "kind"] as const).map((by): Item => ({ label: by === "folder" ? "By folder, the way you left it" : by === "date" ? "By date, newest first" : BY[by], on: v.by === by && !v.pick && (by !== "folder" || !v.only), run: () => wall.turnTo({ by, ...(by === "folder" ? { only: null, pick: null } : {}) }) })),
     { label: wall.listing ? "Back to the wall" : "As a list", keys: finger ? "" : "L", run: () => wall.turnList() }, "line",
     { label: "Everything", keys: wall.docs.size.toLocaleString(), on: !v.only && !v.pick, run: () => wall.turnTo({ only: null, pick: null }) },
     ...(Object.keys(SORTS) as Sort[]).filter((s) => many.has(s)).map((s): Item => ({ label: `Only ${low(SORTS[s])}`, keys: many.get(s)!.toLocaleString(), on: v.only === s, run: () => wall.turnTo({ only: s }) })), "line",

@@ -7,8 +7,8 @@ import { isZip, Zip } from "./zip.ts";
 export interface Cell { text: string; right?: boolean; center?: boolean; bold?: boolean; italic?: boolean; under?: boolean; strike?: boolean; font?: string; fill?: string; color?: string; size?: number; wrap?: boolean; middle?: boolean; line?: boolean; /** Lines above, right, below and left of it, when they are known one by one. */ edges?: string[]; /** Columns and rows it covers. */ span?: [number, number]; hidden?: boolean }
 /** A picture, a chart or a box that lies on the sheet, in pixels from its corner. Charts come the way Excel writes them. */
 export interface Art { x: number; y: number; w: number; h: number; picture?: { type: string; bytes: Uint8Array; packed?: boolean }; chart?: string; /** Shapes, the way Excel writes them. */ shapes?: string; text?: string; fill?: string }
-export interface Table { name: string; /** In pixels. */ widths: number[]; rows: { h: number; cells: (Cell | undefined)[] }[]; more?: number; art?: Art[]; /** The colours of the document, for its charts. */ theme?: Record<string, string>; /** Without the thin lines between cells. */ bare?: boolean; /** The font that most of it is in. */ font?: string }
-export const ROWS = 1500, COLS = 200;
+export interface Table { name: string; /** In pixels. */ widths: number[]; rows: { h: number; cells: (Cell | undefined)[] }[]; more?: number; /** On the last one: how many sheets of the file come after it. */ rest?: number; art?: Art[]; /** The colours of the document, for its charts. */ theme?: Record<string, string>; /** Without the thin lines between cells. */ bare?: boolean; /** The font that most of it is in. */ font?: string }
+export const ROWS = 1500, COLS = 200, SHEETS = 20;
 
 /** Reads any spreadsheet. The name says little: half of all ".xls" files on the web are really web pages. */
 export async function readTables(path: string, bytes: Uint8Array): Promise<Table[]> {
@@ -23,12 +23,13 @@ export async function readTables(path: string, bytes: Uint8Array): Promise<Table
 /** Tables written as a web page, or in the XML that Excel used for a while. */
 function readMarkup(source: string): Table[] {
   const plain = (s: string) => unescape(s.replace(/<br\b[^>]*>/gi, " ").replace(/<[^>]*>/g, "")).replace(/\s+/g, " ").trim(), numeric = (t: string) => /^[-+(]?[$€£]?\s?[\d.,]+%?\)?$/.test(t);
-  const list = [...source.matchAll(/<(?:\w+:)?(table|worksheet)\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?\1>/gi)].slice(0, 20), out: Table[] = [];
+  const found = [...source.matchAll(/<(?:\w+:)?(table|worksheet)\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?\1>/gi)], list = found.slice(0, SHEETS), out: Table[] = [];
   for (const [, , head, body] of list) {
     const rows = [...body!.matchAll(/<(?:\w+:)?(tr|row)\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:\w+:)?\1>)/gi)].map((r) => [...(r[2] ?? "").matchAll(/<(?:\w+:)?(td|th|cell)\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:\w+:)?\1>)/gi)].map((c): Cell | undefined => { const text = plain(c[2] ?? ""); return text ? { text, right: numeric(text), bold: c[1]!.toLowerCase() === "th" } : undefined; })), n = Math.min(COLS, Math.max(0, ...rows.map((r) => r.length)));
     if (!n) continue;
     out.push({ name: unescape(/\bss:Name="([^"]*)"/i.exec(head!)?.[1] ?? ""), widths: Array.from({ length: n }, (_, c) => Math.min(320, 14 + 7.2 * Math.max(4, ...rows.slice(0, 200).map((r) => Math.min(44, r[c]?.text.length ?? 0))))), rows: rows.slice(0, ROWS).map((cells) => ({ h: 21, cells: cells.slice(0, COLS) })), ...(rows.length > ROWS ? { more: rows.length - ROWS } : {}) });
   }
+  if (out.length && found.length > SHEETS) out.at(-1)!.rest = found.length - SHEETS;
   return out;
 }
 
@@ -68,7 +69,8 @@ export async function readXlsx(zip: Zip): Promise<Table[]> {
   let whole = false;
   const out: Table[] = [], raws = zip.names.some((n) => /charts\/chart/.test(n)) ? new Map<string, Map<number, string>>() : null;
   for (const [a] of each(tag2(book, "sheets"), "sheet")) {
-    if (at(a, "state")?.includes("idden") || out.length >= 20) continue;
+    if (at(a, "state")?.includes("idden")) continue;
+    if (out.length >= SHEETS) { out[SHEETS - 1]!.rest = (out[SHEETS - 1]!.rest ?? 0) + 1; continue; }
     const target = links.get(at(a, "r:id") ?? "") ?? "", xml = await zip.text(target.startsWith("/") ? target.slice(1) : `xl/${target}`), t: Table = { name: unescape(at(a, "name") ?? ""), widths: [], rows: [], ...(fonts[0]?.font ? { font: fonts[0].font } : {}) };
     const usual = Number(/defaultColWidth="([\d.]+)"/.exec(xml)?.[1] ?? 8.43), width = new Map<number, number>();
     for (const [c] of each(xml, "col")) for (let i = Math.max(1, Number(at(c, "min"))); i <= Math.min(COLS, Number(at(c, "max"))); i++) width.set(i - 1, at(c, "hidden") === "1" ? 0 : Number(at(c, "width") ?? usual));

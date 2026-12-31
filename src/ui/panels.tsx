@@ -104,7 +104,7 @@ function Cloud({ wall }: { wall: Wall }) {
       <label>Key<input type="password" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" required /></label>
       {wrong && <p className="wrong" role="alert">{wrong}</p>}
       <button type="submit" className="main" disabled={busy}>{busy ? "Connecting" : "Start syncing"}</button>
-      <p className="fine">You get both when you set up your own cloud. It runs with almost any host, or on a computer at home. How to do that is on filewall.placeright.now.</p>
+      <p className="fine">You get both when you set up your own cloud. It runs with almost any host, or on a computer at home. How to do that is on filewall.placeright.now, in the guide “Your wall on a phone”.</p>
     </form>
   );
 }

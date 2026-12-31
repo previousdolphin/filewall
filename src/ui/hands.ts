@@ -48,7 +48,8 @@ export class Hands {
     this.wall = wall; this.el = el;
     const on = <K extends keyof HTMLElementEventMap>(name: K, fn: (e: HTMLElementEventMap[K]) => void, o: AddEventListenerOptions = {}) => el.addEventListener(name, fn, { signal: this.off.signal, ...o });
     on("pointerdown", this.down); on("pointermove", this.move); on("pointerup", this.up); on("pointercancel", this.cancel);
-    on("wheel", this.wheel, { passive: false }); on("contextmenu", this.menu);
+    on("wheel", this.wheel, { passive: false }); on("contextmenu", this.menu); on("pointerleave", this.away);
+    this.off.signal.addEventListener("abort", wall.camera.on(this.away));
     window.addEventListener("keydown", this.key, { signal: this.off.signal }); window.addEventListener("keyup", this.keyUp, { signal: this.off.signal });
     document.addEventListener("copy", this.copy, { signal: this.off.signal });
     // The browser would go on selecting by itself, and lose its way between the words of a PDF.
@@ -136,6 +137,9 @@ export class Hands {
     this.over = hit && { id: hit.id, x: e.clientX, y: e.clientY };
     for (const f of this.fns) f();
   }
+
+  /** The pointer has left the wall, or the wall has moved under it: the name beside it belongs to nothing any more. */
+  private away = (): void => { if (this.over) { this.over = null; for (const f of this.fns) f(); } };
 
   private drag(g: Grip): void {
     const w = this.wall, at = w.camera.toWorld(g.px, g.py);

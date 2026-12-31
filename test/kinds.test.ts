@@ -32,6 +32,13 @@ test("a web page called .xls is still a table", async () => {
   const t = await readTables("export.xls", text("<html><table><tr><th>Name</th><th>Sum</th></tr><tr><td>Salt &amp; rope</td><td>12.50</td></tr></table></html>"));
   assert.deepEqual(t[0]!.rows.map((r) => r.cells.map((c) => c?.text)), [["Name", "Sum"], ["Salt & rope", "12.50"]]); assert.ok(t[0]!.rows[1]!.cells[1]!.right);
 });
+test("a workbook with more sheets than fit says how many are missing", async () => {
+  const names = Array.from({ length: 25 }, (_, i) => `Sheet ${i + 1}`), rows = `<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>word</t></is></c></row></sheetData></worksheet>`;
+  const xlsx = zipUp([["xl/workbook.xml", text(`<workbook><sheets>${names.map((n, i) => `<sheet name="${n}" sheetId="${i + 1}" r:id="r${i}"${i === 3 ? ' state="hidden"' : ""}/>`).join("")}</sheets></workbook>`)], ["xl/_rels/workbook.xml.rels", text(`<Relationships>${names.map((_, i) => `<Relationship Id="r${i}" Target="worksheets/s${i}.xml"/>`).join("")}</Relationships>`)], ...names.map((_, i): [string, Uint8Array] => [`xl/worksheets/s${i}.xml`, text(rows)])]);
+  const ods = zipUp([["content.xml", text(names.map((n) => `<table:table table:name="${n}"><table:table-row><table:table-cell office:value-type="string"><text:p>word</text:p></table:table-cell></table:table-row></table:table>`).join(""))]]);
+  const html = text(names.map(() => "<table><tr><td>word</td></tr></table>").join(""));
+  for (const [name, bytes, rest] of [["Many.xlsx", xlsx, 4], ["Many.ods", ods, 5], ["Many.xls", html, 5]] as const) { const t = await readTables(name, bytes); assert.equal(t.length, 20, name); assert.equal(t.at(-1)!.rest, rest, name); assert.ok(t.slice(0, -1).every((s) => !s.rest)); }
+});
 test("numbers are shown the way their format asks", () => {
   for (const [n, f, want] of [[2.5, "# ?/?", "2 1/2"], [0.333, "# ?/?", "1/3"], [3, "# ??/??", "3"], [-1234.5, "#,##0.00;(#,##0.00)", "(1,234.50)"], [0.256, "0.0%", "25.6%"], [43363, "m/d/yyyy", "9/20/2018"], [7, "000", "007"], [1500, '"$"#,##0', "$1,500"]] as [number, string, string][]) assert.equal(show(n, f), want, f);
 });

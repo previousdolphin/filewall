@@ -103,7 +103,7 @@ export function Chosen({ wall }: { wall: Wall }) {
       <b role="status">{n.toLocaleString()}<span> selected</span></b>
       {!wall.viewed && <button type="button" title={`Put them side by side on the wall (${mac ? "⌘" : "Ctrl+"}G)`} onClick={() => wall.group(ids())}>Group</button>}
       <button type="button" title="Save them as a view that others can open" onClick={() => { wall.panel = { kind: "share" }; wall.bump(); }}>Share</button>
-      <button type="button" className={wall.shared ? "" : "danger"} title={wall.shared ? "The files stay where they are" : "They can be put back"} onClick={() => void wall.remove(ids())}>{wall.shared ? "Take out" : "Trash"}</button>
+      <button type="button" className={wall.shared ? "" : "danger"} title={wall.shared ? "The files stay where they are" : wall.store.putBack ? "They can be put back" : "Moves the files to the trash"} onClick={() => void wall.remove(ids())}>{wall.shared ? "Take out" : "Trash"}</button>
       <button type="button" aria-haspopup="menu" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); wall.menu = { x: r.left, y: Math.max(60, r.top - 330), ids: ids() }; wall.bump(); }}>More</button>
       <button type="button" className="x" aria-label="Select nothing" title="Select nothing (Esc)" onClick={() => { wall.sel = new Set(); wall.bump(); }}><Icon name="close" /></button>
     </div>

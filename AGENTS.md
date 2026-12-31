@@ -9,6 +9,7 @@ FileWall lays out every document a person has on one zoomable wall, where they c
 | `desktop/` | Folders, reading in the background, sync, agents, the window |
 | `cloud/` | The web half. `api.ts` and `room.ts` know nothing about where they run; `server.ts` puts them on any computer with Node, `worker.ts` on Cloudflare. A change belongs in the first two, and the tests in `test/sync.test.ts` run against either |
 | `blood/` | The parts written in Blood, and what they compile to |
+| `docs/` | The guides. When a change alters what a person sees or does, change the guide too |
 | `test/` | The tests |
 
 - `Place` (`shared/place.ts`) is one storage over a `Disk`: a folder, a bucket or a server. `Hub` puts several on one wall.

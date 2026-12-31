@@ -53,7 +53,7 @@ Your cloud is ready.
   Address   ${url ?? "shown above, it ends in workers.dev"}
   Key       ${key}
 
-In the desktop app, click "Only on this computer" at the top right and enter both.
+In the desktop app, click the name of the wall, choose Cloud and enter both.
 On your phone or in any browser, open the address and enter the key.
 Keep the key in your password manager: anyone who has it can read and change your wall.
 `);

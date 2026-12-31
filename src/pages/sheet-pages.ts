@@ -49,6 +49,8 @@ export async function tablePages(tables: Table[]): Promise<Page[]> {
       } while (from < t.rows.length && out.length < MOST);
     }
   }
+  const rest = tables.at(-1)?.rest, end = out.at(-1);
+  if (rest && end) end.html = end.html.replace(/^<div class="(cells leaf[^"]*)"(?: data-more="([^"]*)")?/, (_, c, rows) => `<div class="${c}" data-more="${rows ? `${rows}, ` : ""}and ${rest} more sheet${rest === 1 ? "" : "s"}"`);
   return out.length ? out : [{ w: PAGE_W, h: PAGE_H, text: "", html: "" }];
 }
 const face = (f: string) => fontStack(f).replace(/"/g, "'");

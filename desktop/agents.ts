@@ -42,7 +42,7 @@ export interface Around {
   /** Word files as clean text, by the reader in Blood. */
   word(bytes: Uint8Array): string | null;
   /** Asks the window, which knows what the person sees. */
-  ask(what: "save" | "where" | "show" | "group" | "layout" | "shape" | "puzzle" | "dress" | "look" | "allow", by: string, data: unknown, ms?: number): Promise<unknown>;
+  ask(what: "save" | "where" | "show" | "free" | "group" | "layout" | "shape" | "puzzle" | "dress" | "look" | "allow", by: string, data: unknown, ms?: number): Promise<unknown>;
   changed(): void;
   /** An agent has changed something, and the person should hear of it. */
   did(by: string, say: string, n: number, can: boolean): void;
@@ -389,6 +389,7 @@ export class Agents {
     group: async (a, by) => {
       const docs = [...new Set(a.ids as string[])].map((id) => this.doc(id)), name = String(a.name ?? "").trim().slice(0, 80);
       if (!docs.length) throw new No("Which documents?");
+      await this.o.ask("free", by, null); // Before the person is asked about something that can't happen now.
       await this.may(by, `put ${docs.length} documents side by side${name ? ` as "${name}"` : ""}`, docs.map((d) => titleOf(d.path)));
       await this.o.ask("group", by, { ids: docs.map((d) => d.id), name, columns: Math.min(60, Math.max(0, Math.floor(Number(a.columns) || 0))) });
       this.note(by, `Put ${docs.length} documents side by side${name ? `: ${name}` : ""}`);
@@ -412,6 +413,7 @@ export class Agents {
       const puzzle = Array.isArray(a.puzzle) ? [...new Set((a.puzzle as string[]).map((id) => this.doc(id).id))] : [], to = (Array.isArray(a.shapes) ? (a.shapes as string[]) : []).map((s) => { const i = s.indexOf("->"); if (i < 0) throw new No(`Write each one as: id -> shape. This isn't: ${s.slice(0, 80)}`); const d = this.doc(s.slice(0, i).trim()), shape = s.slice(i + 2).trim(), wrong = wrongShape(shape); if (wrong) throw new No(`${titleOf(d.path)}: ${wrong}`); return { id: d.id, shape }; });
       if (!to.length && !puzzle.length) throw new No("Give shapes, or the ids for a puzzle.");
       const n = to.length + puzzle.length, say = `${n === 1 ? titleOf(this.doc(to[0]?.id ?? puzzle[0]).path) : `${n} documents`}`;
+      await this.o.ask("free", by, null);
       await this.may(by, `change the shape of ${say} on the wall`, to.map((t) => `${titleOf(this.doc(t.id).path)}: ${t.shape.slice(0, 60) || "none"}`));
       if (to.length) await this.o.ask("shape", by, to);
       const fit = puzzle.length ? await this.o.ask("puzzle", by, puzzle) : 0;
@@ -426,9 +428,11 @@ export class Agents {
       if (set && set !== "none" && toSet(pic(set)) !== set) throw new No(`There is no backdrop "${set.slice(0, 40)}". There are: ${Object.keys(SETS).join(", ")}, none, or: like <id of a picture>`);
       if (box && toBox(pic(boxOf(box))) !== boxOf(box)) throw new No(`An area can't close to "${box.slice(0, 40)}". It can be: ${Object.keys(CLOSED).join(", ")}, or any thing. Add " open" to choose it without closing the area now.`);
       const say = [set === undefined ? "" : set && set !== "none" ? `put ${SETS[set]?.name ?? "a picture"} behind an area` : "take away the backdrop of an area", box === undefined ? "" : isShut(box) ? "close an area" : "change how an area opens and closes"].filter(Boolean).join(" and ");
+      await this.o.ask("free", by, null);
       await this.may(by, `${say} on the wall`, ids.map((i) => titleOf(this.doc(i).path)));
       const n = await this.o.ask("dress", by, { ids, set, box });
-      this.note(by, say[0]!.toUpperCase() + say.slice(1));
+      const did = say.replace("take away", "took away").replace("close an", "closed an").replace("change how", "changed how");
+      this.note(by, did[0]!.toUpperCase() + did.slice(1));
       return { areas: n, say: "Only the wall changed, not the files. The person can undo it on the wall." };
     },
     suggestions: async () => {
