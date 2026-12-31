@@ -1,0 +1,39 @@
+namespace wall.gate
+
+/// Each agent has a number, and 0 means that it didn't work. After a trap the whole module is to be thrown away.
+@export("gate_open") pub fn gate_open(setup: [u8], level: u32) -> u64 {
+    let g: Option<Gate> = try Gate.open(setup, level)
+    match move g {
+        .Some(q) => match std.hot.try_box_new<Gate>(move q) { .Ok(h) => h, .Err(_) => 0 }
+        .None => 0
+    }
+}
+/// How many bytes wait to be picked up, or 4,000,000,000 when there is no such agent.
+priv fn size(h: u64) -> u32 { std.hot.try_with_box<Gate, u32>(h, { g => g.waits().len().to_u32() }) ?? 4_000_000_000 }
+
+@export("gate_hear") pub fn gate_hear(h: u64, message: [u8]) -> u32 {
+    let _ = std.hot.try_with_box_mut<Gate, bool>(h, { mut g => g.hear(message); true })
+    size(h)
+}
+@export("gate_answer") pub fn gate_answer(h: u64, n: u32, good: u32, text: [u8]) -> u32 {
+    let said = std.text.from_utf8_slice(text) catch { _ => "The answer wasn't text." }
+    let _ = std.hot.try_with_box_mut<Gate, bool>(h, { mut g => g.answer(n, good == 1, said) })
+    size(h)
+}
+@export("gate_allow") pub fn gate_allow(h: u64, level: u32) -> u32 {
+    let _ = std.hot.try_with_box_mut<Gate, bool>(h, { mut g => (try g.allow(level)).is_ok() })
+    size(h)
+}
+/// Copies what waits into `out` and forgets it. Answers how much it was, or 4,000,000,000 when it doesn't fit.
+@export("gate_take") pub fn gate_take(h: u64, mut out: [u8]) -> u32 {
+    let n = std.hot.try_with_box_mut<Gate, u32>(h, { mut g =>
+        let b = g.waits()
+        let len = b.len()
+        if len > out.len() { return 4_000_000_000 }
+        for i in 0..len { out[i] = b[i] }
+        g.taken()
+        len.to_u32()
+    })
+    n ?? 4_000_000_000
+}
+@export("gate_close") pub fn gate_close(h: u64) -> u32 { if std.hot.try_box_drop<Gate>(h) { 1 } else { 0 } }

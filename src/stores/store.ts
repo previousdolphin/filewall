@@ -1,0 +1,75 @@
+import type { Found } from "../../shared/find.ts";
+import type { Part } from "../../shared/hub.ts";
+import type { Written } from "../../shared/place.ts";
+import type { Doc, Group, GroupPatch, MetaPatch, Place, Version } from "../../shared/types.ts";
+
+export type { Found, Part, Written };
+export interface SyncState { state: "off" | "ok" | "busy" | "offline" | "refused"; pending: number; at: number; error?: string; url?: string }
+export interface WallInfo { id: string; name: string; parts: Part[]; docs: Doc[]; groups: Group[] }
+/** What is known about a document without drawing it: how long it is, and roughly what its first page looks like. */
+export interface Look { id: string; pages: number; look: string }
+
+export type StoreEvent =
+  | { type: "rows"; docs: Doc[]; groups: Group[] }
+  | { type: "wall"; wall: WallInfo | null }
+  | { type: "part"; part: Part }
+  | { type: "parts"; parts: Part[]; name?: string }
+  /** These documents have been read since they were last asked about. */
+  | { type: "read"; ids: string[] }
+  | { type: "sync"; sync: SyncState; part?: string }
+  | { type: "notice"; text: string; tone?: "calm" | "warn" }
+  | { type: "vanished"; part: string; ids: string[] }
+  /** An agent wants something from the window. The answer goes back with the same number. */
+  | { type: "ask"; ask: number; what: "where" | "show" | "group" | "layout" | "shape" | "puzzle" | "look" | "allow" | "never mind"; by: string; data: unknown }
+  /** Who is connected, or what they may do, has changed. */
+  | { type: "agents" }
+  | { type: "did"; by: string; say: string; n: number; can: boolean }
+  | { type: "command"; name: string };
+
+export interface PickSpot { name: string; path: string; note: string }
+/** The ways to bring in storage. The desktop app, and the web app, each do it their own way. */
+export interface StorageDesk {
+  /** Whether a folder on this computer can be picked. */
+  readonly picks: boolean;
+  spots(): Promise<PickSpot[]>;
+  openSpot(path: string, name: string): Promise<void>;
+  /** Several at once, side by side on one wall. */
+  openMany?(spots: PickSpot[]): Promise<void>;
+  chooseFolder(): Promise<boolean>;
+  connect(kind: "bucket" | "server", fields: Record<string, string>): Promise<{ error?: string }>;
+  drop?(id: string): Promise<void>;
+  show?(id: string): void;
+}
+
+/** Where the wall's documents live. The desktop app and the web app each bring their own. */
+export interface Store {
+  readonly kind: "desktop" | "web";
+  load(): Promise<WallInfo | null>;
+  read(id: string): Promise<{ bytes: Uint8Array; stamp: string }>;
+  /** `base` is the stamp of the contents the edit started from. */
+  write(id: string, bytes: Uint8Array, base: string): Promise<Written>;
+  create(path: string, bytes: Uint8Array, place: Place | null, part?: string): Promise<Doc>;
+  patch(docs: MetaPatch[], groups: GroupPatch[]): Promise<void>;
+  remove(ids: string[]): Promise<void>;
+  versions(id: string): Promise<Version[]>;
+  readVersion(id: string, hash: string): Promise<Uint8Array>;
+  /** Searches the documents that have been read, drawn or not. */
+  find(q: string): Promise<Found[]>;
+  /** Documents that are equal, byte for byte, where that takes more than comparing what is known. */
+  same?(): Promise<string[][]>;
+  /** Words that run through some of the documents. */
+  themes?(): Promise<{ word: string; docs: number }[]>;
+  looks(ids: string[]): Promise<Look[]>;
+  keepLook(id: string, stamp: string, look: Omit<Look, "id">): void;
+  /** A picture made by the computer itself, for files the wall can't draw. `large` is for looking at up close. Empty when there is none. */
+  picture(id: string, large?: boolean): Promise<string>;
+  syncNow(): void;
+  confirmVanished?(part: string): void;
+  /** Brings back documents that have just been deleted, for storages without a trash that people can open. */
+  putBack?(docs: Doc[]): Promise<void>;
+  /** Set by the wall: saves what is being written, before a storage is taken away. False if that didn't work. */
+  leaving?: () => Promise<boolean>;
+  /** For adding to the wall that is open, where that is possible. */
+  readonly desk?: StorageDesk;
+  on(fn: (e: StoreEvent) => void): () => void;
+}

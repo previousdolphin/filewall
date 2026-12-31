@@ -1,0 +1,6 @@
+/// FileWall in Blood. `blood test` checks everything; `blood build wall.door.main -o wall-door` makes the small reader program;
+/// `blood build web --target wasm32-unknown-unknown --emit cdylib -o engine.wasm` makes the same reader for the browser and Cloudflare.
+Workspace {
+    members: ["read", "door", "web", "gate"]
+    toolchain: "0.0.28"
+}

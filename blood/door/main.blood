@@ -1,0 +1,22 @@
+namespace wall.door
+
+/// `wall-door letter.docx` prints a Word file as clean text, the way a model would read it.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() { std.sys.Stdio.eprintln("Give it a Word or text file."); return 2 }
+        try {
+            let data = std.sys.Fs.read(args[0])?
+            let said: str = if args[0].ends_with(".docx") {
+                let d = wall.read.word(data)?
+                for n in d.notes { std.sys.Stdio.eprintln(n) }
+                d.parts[0].text.clone()
+            } else { wall.read.plain(data) }
+            std.sys.Stdio.write_out(said)?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Can't open $path."); 1 }
+            e => { std.sys.Stdio.eprintln(e.say()); 1 }
+        }
+    }
+}

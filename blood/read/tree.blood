@@ -1,0 +1,117 @@
+namespace wall.read
+
+/// An XML file as a tree. Everything in it is a number; 0 is the file itself, and as an answer it means "none".
+pub struct Tree {
+    priv scan: xml.Scanner
+    priv toks: Vec<xml.Token>
+    priv links: Vec<Link>
+}
+@derive(Copy)
+priv struct Link { up: u32, next: u32, first: u32, last: u32 }
+
+const MOST_TWIGS: u64 = 6_000_000
+const MOST_DEEP: u64 = 400
+
+pub fn Tree.parse(data: [u8]) -> Tree fails { Error } {
+    let scan = xml.Scanner.with_options(xml.Options { max_token_bytes: 64_000_000, max_buffer_bytes: 512_000_000, reject_duplicate_attrs: false })
+    scan.push(data)
+    scan.finish()
+    let toks: Vec<xml.Token> = [xml.Token { kind: .Declaration, start: 0, end: 0, name_start: 0, name_end: 0, prefix_end: 0, local_start: 0, body_start: 0, body_end: 0, attr_count: 0 }]
+    let links: Vec<Link> = [Link { up: 0, next: 0, first: 0, last: 0 }]
+    let at: u32 = 0
+    let deep: u64 = 0
+    while true {
+        let step = scan.next() catch { _ => fail .Damaged }
+        let tok = match step { .Token(token) => token, _ => break }
+        match tok.kind {
+            .EndTag => { if at != 0 { at = links[at.to_u64()].up; deep -= 1 } }
+            .StartTag | .EmptyTag | .Text | .Cdata => {
+                let id = toks.len().to_u32()
+                if toks.len() >= MOST_TWIGS { fail .TooBig }
+                toks.push(tok)
+                links.push(Link { up: at, next: 0, first: 0, last: 0 })
+                let up = at.to_u64()
+                let last = links[up].last
+                if last == 0 { links[up].first = id } else { links[last.to_u64()].next = id }
+                links[up].last = id
+                if tok.kind is .StartTag { at = id; deep += 1; if deep > MOST_DEEP { fail .Damaged } }
+            }
+            _ => ()
+        }
+    }
+    if toks.len() < 2 { fail .Damaged }
+    Tree { scan: move scan, toks: move toks, links: move links }
+}
+
+pub fn Tree.first(t: Tree, i: u32) -> u32 { t.links[i.to_u64()].first }
+pub fn Tree.next(t: Tree, i: u32) -> u32 { t.links[i.to_u64()].next }
+pub fn Tree.up(t: Tree, i: u32) -> u32 { t.links[i.to_u64()].up }
+pub fn Tree.is_text(t: Tree, i: u32) -> bool { t.toks[i.to_u64()].kind is .Text | .Cdata }
+/// The name of an element, without what stands before its colon.
+pub fn Tree.name(t: Tree, i: u32) -> [u8] from { t } { let k = t.toks[i.to_u64()]; if k.kind is .StartTag | .EmptyTag { k.local(t.scan.buffer()) } else { t.scan.buffer()[0..0] } }
+pub fn Tree.named(t: Tree, i: u32, name: str) -> bool { t.name(i).eq(name) }
+/// The first element of that name directly inside.
+pub fn Tree.child(t: Tree, i: u32, name: str) -> u32 {
+    let k = t.first(i)
+    while k != 0 { if t.named(k, name) { return k }; k = t.next(k) }
+    0
+}
+/// The first element of that name anywhere inside.
+pub fn Tree.find(t: Tree, i: u32, name: str) -> u32 {
+    let k = t.first(i)
+    while k != 0 {
+        if t.named(k, name) { return k }
+        k = t.after(k, i, true)
+    }
+    0
+}
+/// The next one when going through everything inside `top`, one after the other.
+pub fn Tree.after(t: Tree, i: u32, top: u32, into: bool) -> u32 {
+    if into && t.first(i) != 0 { return t.first(i) }
+    let k = i
+    while k != top && k != 0 { if t.next(k) != 0 { return t.next(k) }; k = t.up(k) }
+    0
+}
+pub fn Tree.attr(t: Tree, i: u32, name: str) -> Option<str> {
+    if i == 0 { return .None }
+    let k = t.toks[i.to_u64()]
+    if !(k.kind is .StartTag | .EmptyTag) { return .None }
+    match k.attr(t.scan.buffer(), name) { .Some(a) => .Some(a.value(t.scan.buffer())), .None => .None }
+}
+/// The same, but with what stands before the colon, such as `r:id`.
+pub fn Tree.attr_exact(t: Tree, i: u32, name: str) -> Option<str> {
+    if i == 0 { return .None }
+    let k = t.toks[i.to_u64()]
+    if !(k.kind is .StartTag | .EmptyTag) { return .None }
+    match k.attr_qualified(t.scan.buffer(), name) { .Some(a) => .Some(a.value(t.scan.buffer())), .None => .None }
+}
+/// `val` of a small element such as `<w:jc w:val="left"/>`, found directly inside.
+pub fn Tree.val(t: Tree, i: u32, name: str) -> Option<str> { t.attr(t.child(i, name), "val") }
+/// Whether a switch such as `<w:b/>` is on.
+pub fn Tree.on(t: Tree, i: u32, name: str) -> Option<bool> {
+    let k = t.child(i, name)
+    if k == 0 { return .None }
+    match t.attr(k, "val") { .Some(v) => .Some(v != "0" && v != "false" && v != "off" && v != "none"), .None => .Some(true) }
+}
+/// Writes the text of one piece of text.
+pub fn Tree.push_text(t: Tree, i: u32, mut out: std.bytes.Bytes) {
+    let k = t.toks[i.to_u64()]
+    if k.kind is .Text { xml.decode_into(k.content(t.scan.buffer()), mut out) } else if k.kind is .Cdata { out.push_bytes(k.content(t.scan.buffer())) }
+}
+/// Everything said inside an element.
+pub fn Tree.words(t: Tree, i: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    let k = t.first(i)
+    while k != 0 { t.push_text(k, mut b); k = t.after(k, i, true) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+test "finds its way around" {
+    let t = Tree.parse("<?xml version=\"1.0\"?><w:p w:x=\"1\"><w:r r:id=\"a\"><w:t>Tom &amp; Jerry</w:t></w:r><w:b w:val=\"0\"/><w:i/></w:p>")?
+    let p = t.child(0, "p")
+    assert t.words(p) == "Tom & Jerry"
+    assert t.attr(p, "x") == .Some("1") && t.attr_exact(t.child(p, "r"), "r:id") == .Some("a")
+    assert t.on(p, "b") == .Some(false) && t.on(p, "i") == .Some(true) && t.on(p, "u") == .None
+    assert t.named(t.find(0, "t"), "t")
+}
+test "says when a file is broken" { assert (try Tree.parse("<a><b")) is .Err(.Damaged) }

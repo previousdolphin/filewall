@@ -1,0 +1,108 @@
+namespace wall.read
+
+/// Writes Markdown, and keeps one empty line between things.
+pub struct Out {
+    priv b: std.bytes.Bytes
+    priv gap: Gap = .None
+    /// Inside a cell there is no room for headings and tables, only for lines.
+    priv flat: bool = false
+}
+@derive(Copy, Eq)
+priv enum Gap { None, Line, Block }
+
+pub fn Out.new() -> Out { Out { b: std.bytes.Bytes.new() } }
+pub fn Out.flat() -> Out { Out { b: std.bytes.Bytes.new(), flat: true } }
+pub fn Out.len(o: Out) -> u64 { o.b.len() }
+pub fn Out.full(o: Out) -> bool { o.b.len() > MOST_TEXT }
+pub fn Out.done(move o: Out) -> str { let Out { b, .. } = move o; std.bytes.Bytes.into_str_lossy(move b) }
+
+priv fn Out.open(mut o: Out, near: bool) {
+    if o.b.is_empty() { return }
+    o.b.push_byte('\n')
+    if !o.flat && !(near && o.gap is .Line) { o.b.push_byte('\n') }
+}
+/// A paragraph.
+pub fn Out.para(mut o: Out, text: [u8]) {
+    let t = trimmed(text)
+    if t.is_empty() { return }
+    o.open(false)
+    o.b.push_bytes(t)
+    o.gap = .Block
+}
+pub fn Out.heading(mut o: Out, level: u64, text: [u8]) {
+    let t = trimmed(text)
+    if t.is_empty() { return }
+    o.open(false)
+    if !o.flat { for _ in 0..std.num.clamp<u64>(level, 1, 6) { o.b.push_byte('#') }; o.b.push_byte(' ') }
+    for c in t { o.b.push_byte(if c == '\n' { ' ' } else { c }) }
+    o.gap = .Block
+}
+/// One entry of a list. Entries follow each other without an empty line.
+pub fn Out.item(mut o: Out, depth: u64, mark: str, text: [u8]) {
+    let t = trimmed(text)
+    if t.is_empty() { return }
+    o.open(true)
+    let deep = std.num.min<u64>(depth, 12)
+    for _ in 0..deep { o.b.push_str("  ") }
+    o.b.push_str(mark)
+    o.b.push_byte(' ')
+    for c in t { o.b.push_byte(c); if c == '\n' { for _ in 0..(deep + 1) { o.b.push_str("  ") } } }
+    o.gap = .Line
+}
+/// Text that keeps every space and line, such as code.
+pub fn Out.code(mut o: Out, text: [u8]) {
+    if trimmed(text).is_empty() { return }
+    o.open(false)
+    o.b.push_str("```\n")
+    o.b.push_bytes(text)
+    if text[text.len() - 1] != '\n' { o.b.push_byte('\n') }
+    o.b.push_str("```")
+    o.gap = .Block
+}
+pub fn Out.rule(mut o: Out) { if !o.b.is_empty() { o.open(false); o.b.push_str("---"); o.gap = .Block } }
+
+/// A table. The first row is its head. Cells may hold line breaks.
+pub fn Out.table(mut o: Out, rows: Vec<Vec<str>>) {
+    let wide: u64 = 0
+    for r in rows { wide = std.num.max<u64>(wide, r.len()) }
+    if wide == 0 { return }
+    if o.flat { for r in rows { let line: str = ""; for c in r { if !c.trim().is_empty() { if !line.is_empty() { line.push("; ") }; line.push(c.trim()) } }; o.para(line) }; return }
+    o.open(false)
+    for i in 0..rows.len() {
+        if i > 0 { o.b.push_byte('\n') }
+        o.b.push_byte('|')
+        for k in 0..wide {
+            o.b.push_byte(' ')
+            if k < rows[i].len() { push_cell(mut o.b, rows[i][k]) }
+            o.b.push_str(" |")
+        }
+        if i == 0 { o.b.push_str("\n|"); for _ in 0..wide { o.b.push_str(" --- |") } }
+    }
+    o.gap = .Block
+}
+fn push_cell(mut b: std.bytes.Bytes, s: str) {
+    for c in trimmed(s) {
+        if c == '|' { b.push_str("\\|") } else if c == '\n' { b.push_str("<br>") } else if c != '\r' { b.push_byte(c) }
+    }
+}
+
+/// The same without the space around it.
+pub fn trimmed(b: [u8]) -> [u8] from { b } {
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && blank(b[from]) { from += 1 }
+    while to > from && blank(b[to - 1]) { to -= 1 }
+    b[from..to]
+}
+@inline pub fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\x0b' || c == '\x0c' }
+
+test "keeps one empty line between things" {
+    let o = Out.new()
+    o.heading(1, "Lease\nof a flat")
+    o.para("  First.  ")
+    o.item(0, "-", "one")
+    o.item(1, "a)", "two\nlines")
+    o.para("Last.")
+    o.table([["Item", "Cost"], ["Rent|mo", "1\n2"]])
+    assert o.done() == "# Lease of a flat\n\nFirst.\n\n- one\n  a) two\n    lines\n\nLast.\n\n| Item | Cost |\n| --- | --- |\n| Rent\\|mo | 1<br>2 |"
+}

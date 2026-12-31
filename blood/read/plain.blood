@@ -1,0 +1,37 @@
+namespace wall.read
+
+/// Text files come in several alphabets. The mark at the start tells, and without one it is UTF-8 or the old Windows one.
+pub fn plain(data: [u8]) -> str {
+    if data.starts_with(b"\xEF\xBB\xBF") { return std.text.from_utf8_lossy(data[3..]) }
+    if data.starts_with(b"\xFF\xFE") { return wide(data[2..], false) }
+    if data.starts_with(b"\xFE\xFF") { return wide(data[2..], true) }
+    if data.is_valid_utf8() { return std.text.from_utf8_lossy(data) }
+    // Without a mark, every other byte being empty gives UTF-16 away.
+    let n = std.num.min<u64>(data.len(), 4000)
+    let even: u64 = 0
+    let odd: u64 = 0
+    for i in 0..n { if data[i] == 0 { if i % 2 == 0 { even += 1 } else { odd += 1 } } }
+    if n > 8 && odd * 5 > n * 2 { return wide(data, false) }
+    if n > 8 && even * 5 > n * 2 { return wide(data, true) }
+    std.text.from_windows_1252(data)
+}
+priv fn wide(d: [u8], big: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i + 1 < d.len() {
+        let c: u32 = if big { d.load_u16_be(i).to_u32() } else { d.load_u16_le(i).to_u32() }
+        i += 2
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < d.len() {
+            let e: u32 = if big { d.load_u16_be(i).to_u32() } else { d.load_u16_le(i).to_u32() }
+            if e >= 0xDC00 && e < 0xE000 { c = 0x10000 + ((c - 0xD800) << 10) + (e - 0xDC00); i += 2 }
+        }
+        let _ = b.push_scalar(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+test "knows the common alphabets" {
+    assert plain(b"\xEF\xBB\xBFcaf\xC3\xA9") == "café"
+    assert plain(b"caf\xE9 \x80") == "café €"
+    assert plain(b"\xFF\xFEh\x00\xE9\x00\x3D\xD8\x00\xDE") == "hé😀"
+}

@@ -1,0 +1,417 @@
+namespace wall.read
+
+/// A paragraph style, with what it takes over from the style it is based on.
+priv struct Style { name: str, level: Option<u64>, num: str, deep: u64, bold: bool, slant: bool }
+/// One level of a numbered list.
+priv struct Step { from: u64, how: str, text: str }
+/// Footnotes, endnotes or remarks: what each says by its id, and the ids the text pointed at so far.
+priv struct Notes { said: Map<str, str>, asked: Vec<str> }
+priv struct Word {
+    styles: Map<str, Style>
+    /// List id → its steps, and the counters it shares with other lists of the same kind.
+    lists: Map<str, (Vec<Step>, str)>
+    counts: Map<str, Vec<u64>>
+    goals: Map<str, Goal>
+    foot: Notes
+    end: Notes
+    remarks: Notes
+    /// Whether one paragraph is the title, so that headings go one below.
+    titled: bool
+    changed: bool
+}
+/// A stretch of text that looks the same.
+priv struct Run { text: std.bytes.Bytes, bold: bool, slant: bool, gone: bool, to: str }
+
+pub fn word(data: [u8]) -> Doc fails { Error } {
+    let p = Pack.open(data)?
+    let main = goal_of(p.goals(""), "/officeDocument") ?? "word/document.xml"
+    let .Some(t) = p.tree(main)? else { fail .Damaged }
+    let goals = p.goals(main)
+    let w = Word { styles: word_styles(p, goals)?, lists: word_lists(p, goals)?, counts: Map.new(), foot: word_notes(p, goals, "/footnotes", "footnote")?, end: word_notes(p, goals, "/endnotes", "endnote")?, remarks: word_notes(p, goals, "/comments", "comment")?, goals: move goals, titled: false, changed: false }
+    let body = t.find(0, "body")
+    let k = t.first(body)
+    while k != 0 && !w.titled { if t.named(k, "p") && style_of(w, t, k) is .Some(s) && s.name.eq("title") { w.titled = true }; k = t.next(k) }
+    let out = Out.new()
+    word_blocks(mut w, t, body, mut out)
+    word_tail(mut w, p, mut out)
+    if out.len() == 0 { fail .Empty }
+    let doc = Doc.one(.Word, out.done())
+    if w.changed { doc.notes.push("It has tracked changes. New words are in the text, deleted ones are left out.") }
+    doc
+}
+
+/// Paragraphs and tables, wherever they are: in the body, in a cell, in a box.
+priv fn word_blocks(mut w: Word, t: Tree, top: u32, mut out: Out) {
+    let k = t.first(top)
+    while k != 0 && !out.full() {
+        if t.named(k, "p") { word_para(mut w, t, k, mut out) }
+        else if t.named(k, "tbl") { word_table(mut w, t, k, mut out) }
+        else if t.named(k, "sdt") { word_blocks(mut w, t, t.child(k, "sdtContent"), mut out) }
+        else if t.named(k, "ins") || t.named(k, "customXml") || t.named(k, "smartTag") || t.named(k, "moveTo") { word_blocks(mut w, t, k, mut out) }
+        k = t.next(k)
+    }
+}
+
+priv fn style_of(w: Word, t: Tree, para: u32) -> Option<view Style> from { w } {
+    let id = t.val(t.child(para, "pPr"), "pStyle") ?? ""
+    w.styles.get_view_str(id)
+}
+
+priv fn word_para(mut w: Word, t: Tree, para: u32, mut out: Out) {
+    let look = t.child(para, "pPr")
+    let level: Option<u64> = .None
+    let num: str = ""
+    let deep: u64 = 0
+    let strong = false
+    if style_of(w, t, para) is .Some(s) {
+        // A table of contents repeats what the headings say.
+        if s.name.starts_with("toc ") { return }
+        level = s.level
+        num = s.num.clone()
+        deep = s.deep
+        strong = s.bold
+        if s.name == "title" { level = .Some(0) } else if level is .Some(n) && w.titled { level = .Some(n + 1) }
+    }
+    if level is .None && t.val(look, "outlineLvl") is .Some(v) { let n = std.num.parse_u64(v) ?? 9; if n < 9 { level = .Some(if w.titled { n + 1 } else { n }) } }
+    let own = t.child(look, "numPr")
+    if own != 0 {
+        if t.val(own, "numId") is .Some(v) { num = v.clone() }
+        if t.val(own, "ilvl") is .Some(v) { deep = std.num.parse_u64(v) ?? 0 }
+    }
+    let runs: Vec<Run> = []
+    let boxes: Vec<u32> = []
+    word_runs(mut w, t, para, "", mut runs, mut boxes)
+    let text = join_runs(runs, level is .Some(_) || strong)
+    let mark = if num.is_empty() || num == "0" || trimmed(text).is_empty() { "" } else { word_mark(mut w, num, deep) }
+    if level is .Some(n) {
+        let line = std.bytes.Bytes.new()
+        if !mark.is_empty() && mark != "-" { line.push_str(mark); line.push_byte(' ') }
+        line.push_bytes(trimmed(text))
+        out.heading(n + 1, line)
+    } else if !mark.is_empty() { out.item(deep, mark, text) } else { out.para(text) }
+    for b in boxes { word_blocks(mut w, t, b, mut out) }
+}
+
+/// Collects what a paragraph says, run by run.
+priv fn word_runs(mut w: Word, t: Tree, top: u32, to: str, mut runs: Vec<Run>, mut boxes: Vec<u32>) {
+    let k = t.first(top)
+    while k != 0 {
+        if t.named(k, "r") { word_run(mut w, t, k, to, mut runs, mut boxes) }
+        else if t.named(k, "hyperlink") {
+            let id = t.attr_exact(k, "r:id") ?? ""
+            let goal: str = match w.goals.get_view_str(id) { .Some(g) => if g.outside { g.to.clone() } else { "" }, .None => "" }
+            word_runs(mut w, t, k, goal, mut runs, mut boxes)
+        }
+        else if t.named(k, "del") || t.named(k, "moveFrom") { w.changed = true }
+        else if t.named(k, "ins") || t.named(k, "moveTo") { w.changed = true; word_runs(mut w, t, k, to, mut runs, mut boxes) }
+        else if t.named(k, "fldSimple") || t.named(k, "smartTag") || t.named(k, "customXml") || t.named(k, "dir") || t.named(k, "bdo") { word_runs(mut w, t, k, to, mut runs, mut boxes) }
+        else if t.named(k, "sdt") { word_runs(mut w, t, t.child(k, "sdtContent"), to, mut runs, mut boxes) }
+        else if t.named(k, "oMath") || t.named(k, "oMathPara") { add(mut runs, Look { to: to.clone() }, std.bytes.of_str(t.words(k))) }
+        k = t.next(k)
+    }
+}
+
+/// How a stretch of text looks.
+priv struct Look { bold: bool = false, slant: bool = false, gone: bool = false, to: str = "" }
+priv fn add(mut runs: Vec<Run>, look: Look, text: [u8]) {
+    if text.is_empty() { return }
+    let n = runs.len()
+    if n > 0 && runs[n - 1].bold == look.bold && runs[n - 1].slant == look.slant && runs[n - 1].gone == look.gone && runs[n - 1].to == look.to { runs[n - 1].text.push_bytes(text); return }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(text)
+    runs.push(Run { text: move b, bold: look.bold, slant: look.slant, gone: look.gone, to: look.to.clone() })
+}
+
+priv fn word_run(mut w: Word, t: Tree, run: u32, to: str, mut runs: Vec<Run>, mut boxes: Vec<u32>) {
+    let style = t.child(run, "rPr")
+    if t.on(style, "vanish") == .Some(true) { return }
+    let look = Look { bold: t.on(style, "b") == .Some(true), slant: t.on(style, "i") == .Some(true), gone: t.on(style, "strike") == .Some(true), to: to.clone() }
+    word_said(mut w, t, run, look, mut runs, mut boxes)
+}
+priv fn word_said(mut w: Word, t: Tree, top: u32, look: Look, mut runs: Vec<Run>, mut boxes: Vec<u32>) {
+    let k = t.first(top)
+    while k != 0 {
+        if t.named(k, "t") { let b = std.bytes.Bytes.new(); let c = t.first(k); while c != 0 { t.push_text(c, mut b); c = t.next(c) }; add(mut runs, look, b) }
+        else if t.named(k, "tab") || t.named(k, "ptab") { add(mut runs, look, "\t") }
+        else if t.named(k, "br") { let how = t.attr(k, "type") ?? ""; if how != "page" && how != "column" { add(mut runs, look, "\n") } }
+        else if t.named(k, "cr") { add(mut runs, look, "\n") }
+        else if t.named(k, "noBreakHyphen") { add(mut runs, look, "-") }
+        else if t.named(k, "sym") { let c = std.num.parse_u64_radix(t.attr(k, "char") ?? "", 16) ?? 0; if c > 32 && c < 0xE000 { add(mut runs, look, std.text.from_scalar(c.to_u32())) } }
+        else if t.named(k, "footnoteReference") { let n = asked(mut w.foot, t.attr(k, "id") ?? ""); add(mut runs, Look {}, "[^$n]") }
+        else if t.named(k, "endnoteReference") { let n = asked(mut w.end, t.attr(k, "id") ?? ""); add(mut runs, Look {}, "[^e$n]") }
+        else if t.named(k, "commentReference") { let n = asked(mut w.remarks, t.attr(k, "id") ?? ""); add(mut runs, Look {}, "[comment $n]") }
+        else if t.named(k, "AlternateContent") { word_said(mut w, t, t.child(k, "Choice"), look, mut runs, mut boxes) }
+        else if t.named(k, "ruby") { let r = t.first(t.child(k, "rubyBase")); while r != 0 { if t.named(r, "r") { word_said(mut w, t, r, look, mut runs, mut boxes) }; r = t.next(r) } }
+        else if t.named(k, "drawing") || t.named(k, "pict") || t.named(k, "object") {
+            let box = t.find(k, "txbxContent")
+            if box != 0 { boxes.push(box) }
+            else {
+                let info = t.find(k, "docPr")
+                let said = t.attr(info, "descr") ?? t.attr(info, "title") ?? t.attr(t.find(k, "shape"), "alt") ?? ""
+                let words = std.text.trim(said.replace("\n", " "))
+                add(mut runs, Look {}, if words.is_empty() { "[picture]" } else { "[picture: $words]" })
+            }
+        }
+        k = t.next(k)
+    }
+}
+/// The number of a note, counting them in the order the text points at them.
+priv fn asked(mut n: Notes, id: str) -> u64 {
+    for i in 0..n.asked.len() { if n.asked[i] == id { return i + 1 } }
+    n.asked.push(id.clone())
+    n.asked.len()
+}
+
+/// Puts the stretches together, with stars around what stands out.
+priv fn join_runs(runs: Vec<Run>, plain: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for r in runs {
+        let all = r.text.view_of()
+        let core = trimmed(all)
+        if core.is_empty() { out.push_bytes(all); continue }
+        let lead: u64 = 0
+        while blank(all[lead]) { lead += 1 }
+        out.push_bytes(all[..lead])
+        let mark: str = if plain { "" } else if r.bold && r.slant { "***" } else if r.bold { "**" } else if r.slant { "*" } else { "" }
+        let link = !r.to.is_empty() && !core.eq(r.to)
+        if link { out.push_byte('[') }
+        if r.gone { out.push_str("~~") }
+        out.push_str(mark)
+        out.push_bytes(core)
+        out.push_str(mark)
+        if r.gone { out.push_str("~~") }
+        if link { out.push_str("](${r.to})") }
+        out.push_bytes(all[lead + core.len()..])
+    }
+    out
+}
+
+priv fn word_table(mut w: Word, t: Tree, table: u32, mut out: Out) {
+    let cells: Vec<Vec<u32>> = []
+    let rows: Vec<u32> = []
+    word_rows(t, table, mut rows)
+    let wide: u64 = 0
+    for r in rows { let c: Vec<u32> = []; word_cells(t, r, mut c); wide = std.num.max<u64>(wide, c.len()); cells.push(move c) }
+    // A table with one column only draws a box around things.
+    if wide < 2 { for r in cells { for c in r { word_blocks(mut w, t, c, mut out) } }; return }
+    let grid: Vec<Vec<str>> = []
+    for i in 0..rows.len() {
+        let line: Vec<str> = []
+        for _ in 0..std.num.min<u64>(std.num.parse_u64(t.val(t.child(rows[i], "trPr"), "gridBefore") ?? "0") ?? 0, 60) { line.push("") }
+        for c in cells[i] {
+            let look = t.child(c, "tcPr")
+            let joined = t.child(look, "vMerge")
+            if joined != 0 && t.attr(joined, "val") != .Some("restart") { line.push("") }
+            else { let o = Out.flat(); word_blocks(mut w, t, c, mut o); line.push(o.done()) }
+            for _ in 1..std.num.clamp<u64>(std.num.parse_u64(t.val(look, "gridSpan") ?? "1") ?? 1, 1, 60) { line.push("") }
+        }
+        grid.push(move line)
+    }
+    out.table(grid)
+}
+priv fn word_rows(t: Tree, top: u32, mut rows: Vec<u32>) {
+    let k = t.first(top)
+    while k != 0 { if t.named(k, "tr") { rows.push(k) } else if t.named(k, "sdt") { word_rows(t, t.child(k, "sdtContent"), mut rows) } else if t.named(k, "ins") || t.named(k, "customXml") { word_rows(t, k, mut rows) }; k = t.next(k) }
+}
+priv fn word_cells(t: Tree, top: u32, mut cells: Vec<u32>) {
+    let k = t.first(top)
+    while k != 0 { if t.named(k, "tc") { cells.push(k) } else if t.named(k, "sdt") { word_cells(t, t.child(k, "sdtContent"), mut cells) } else if t.named(k, "customXml") { word_cells(t, k, mut cells) }; k = t.next(k) }
+}
+
+/// What stands beside the text: notes, remarks, and the lines at the top and the foot of the pages.
+priv fn word_tail(mut w: Word, p: Pack, mut out: Out) {
+    let first = true
+    let lines: Vec<str> = []
+    for i in 0..w.foot.asked.len() { if w.foot.said.get_view_str(w.foot.asked[i]) is .Some(s) { lines.push("[^${i + 1}]: $s") } }
+    for i in 0..w.end.asked.len() { if w.end.said.get_view_str(w.end.asked[i]) is .Some(s) { lines.push("[^e${i + 1}]: $s") } }
+    for i in 0..w.remarks.asked.len() { if w.remarks.said.get_view_str(w.remarks.asked[i]) is .Some(s) { lines.push("[comment ${i + 1}] $s") } }
+    let edges: Vec<str> = []
+    for g in w.goals.values_view() {
+        if g.outside || !(g.kind == "/header" || g.kind == "/footer") { continue }
+        let .Some(t) = p.tree(g.to) ?? .None else { continue }
+        let said = spoken(t, 0)
+        if said.len() < 4 || edges.contains(said) { continue }
+        lines.push(if g.kind == "/header" { "Top of the page: $said" } else { "Foot of the page: $said" })
+        edges.push(move said)
+    }
+    for l in lines { if first { out.rule(); first = false }; out.para(l) }
+}
+
+/// The words inside an element, one line for each paragraph, without what was deleted.
+priv fn spoken(t: Tree, top: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    let k = t.first(top)
+    while k != 0 {
+        let into = !(t.named(k, "del") || t.named(k, "Fallback") || t.named(k, "instrText") || t.named(k, "delText"))
+        if t.named(k, "p") && b.len() > 0 && b.byte(b.len() - 1) != ' ' { b.push_byte(' ') } else if t.named(k, "tab") || t.named(k, "br") { b.push_byte(' ') }
+        if t.is_text(k) && t.named(t.up(k), "t") { t.push_text(k, mut b) }
+        k = t.after(k, top, into)
+    }
+    std.text.from_utf8_lossy(trimmed(b))
+}
+priv fn word_notes(p: Pack, goals: Map<str, Goal>, kind: str, name: str) -> Notes fails { Error } {
+    let out = Notes { said: Map.new(), asked: [] }
+    let .Some(at) = goal_of(goals, kind) else { return out }
+    let .Some(t) = p.tree(at)? else { return out }
+    let k = t.first(t.first(0))
+    let top = t.first(0)
+    while top != 0 && !(t.named(top, "footnotes") || t.named(top, "endnotes") || t.named(top, "comments")) { top = t.next(top) }
+    k = t.first(top)
+    while k != 0 {
+        if t.named(k, name) && !(t.attr(k, "type") ?? "").contains("eparat") {
+            let who = t.attr(k, "author") ?? ""
+            let said = spoken(t, k)
+            out.said.insert(t.attr(k, "id") ?? "", if who.is_empty() { said } else { "$who: $said" })
+        }
+        k = t.next(k)
+    }
+    out
+}
+
+priv fn word_styles(p: Pack, goals: Map<str, Goal>) -> Map<str, Style> fails { Error } {
+    let out: Map<str, Style> = Map.new()
+    let .Some(at) = goal_of(goals, "/styles") else { return out }
+    let .Some(t) = p.tree(at)? else { return out }
+    let from: Map<str, str> = Map.new()
+    let k = t.first(t.find(0, "styles"))
+    while k != 0 {
+        if t.named(k, "style") && t.attr(k, "type") == .Some("paragraph") {
+            let id = t.attr(k, "styleId") ?? ""
+            let look = t.child(k, "pPr")
+            let name = std.text.ascii_lower_str(t.val(k, "name") ?? "")
+            let level: Option<u64> = .None
+            if t.val(look, "outlineLvl") is .Some(v) { let n = std.num.parse_u64(v) ?? 9; if n < 9 { level = .Some(n) } }
+            if name.starts_with("heading ") { let n = std.num.parse_u64(name[8..]) ?? 0; if n > 0 && n < 10 { level = .Some(n - 1) } }
+            let list = t.child(look, "numPr")
+            out.insert(id.clone(), Style { name: move name, level, num: t.val(list, "numId") ?? "", deep: std.num.parse_u64(t.val(list, "ilvl") ?? "0") ?? 0, bold: t.on(t.child(k, "rPr"), "b") == .Some(true), slant: t.on(t.child(k, "rPr"), "i") == .Some(true) })
+            if t.val(k, "basedOn") is .Some(b) { from.insert(move id, b.clone()) }
+        }
+        k = t.next(k)
+    }
+    // What a style doesn't say, the one below it does.
+    for id in from.keys() {
+        let below = id.clone()
+        for _ in 0..12 {
+            let .Some(b) = from.get_cloned_str(below) else { break }
+            let .Some(s) = out.get_cloned_str(b) else { break }
+            if out.get_cloned_str(id) is .Some(mine) {
+                if mine.level is .None { mine.level = s.level }
+                if mine.num.is_empty() && !s.num.is_empty() { mine.num = s.num.clone(); mine.deep = s.deep }
+                if s.bold { mine.bold = true }
+                out.insert(id.clone(), move mine)
+            }
+            below = b
+        }
+    }
+    out
+}
+
+/// Every list, with the counters it shares: lists of the same kind go on counting together, unless one says that it starts again.
+priv fn word_lists(p: Pack, goals: Map<str, Goal>) -> Map<str, (Vec<Step>, str)> fails { Error } {
+    let out: Map<str, (Vec<Step>, str)> = Map.new()
+    let .Some(at) = goal_of(goals, "/numbering") else { return out }
+    let .Some(t) = p.tree(at)? else { return out }
+    let kinds: Map<str, u32> = Map.new()
+    let linked: Map<str, u32> = Map.new()
+    let top = t.find(0, "numbering")
+    let k = t.first(top)
+    while k != 0 { if t.named(k, "abstractNum") { kinds.insert(t.attr(k, "abstractNumId") ?? "", k); if t.val(k, "styleLink") is .Some(s) { linked.insert(s.clone(), k) } }; k = t.next(k) }
+    k = t.first(top)
+    while k != 0 {
+        if t.named(k, "num") {
+            let kind = t.val(k, "abstractNumId") ?? ""
+            let from = kinds.lookup_str(kind) ?? 0
+            if t.val(from, "numStyleLink") is .Some(s) { from = linked.lookup_str(s) ?? from }
+            let steps = word_steps(t, from)
+            let own = false
+            let o = t.first(k)
+            while o != 0 {
+                if t.named(o, "lvlOverride") {
+                    let n = std.num.parse_u64(t.attr(o, "ilvl") ?? "0") ?? 0
+                    if n < steps.len() {
+                        if t.child(o, "lvl") != 0 { steps[n] = word_step(t, t.child(o, "lvl")) }
+                        if t.val(o, "startOverride") is .Some(v) { steps[n].from = std.num.parse_u64(v) ?? 1; own = true }
+                    }
+                }
+                o = t.next(o)
+            }
+            let id = t.attr(k, "numId") ?? ""
+            let share: str = if own { "own $id" } else { kind.clone() }
+            out.insert(move id, (move steps, move share))
+        }
+        k = t.next(k)
+    }
+    out
+}
+priv fn word_steps(t: Tree, list: u32) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for _ in 0..9 { out.push(Step { from: 1, how: "bullet", text: "" }) }
+    let k = t.first(list)
+    while k != 0 { if t.named(k, "lvl") { let n = std.num.parse_u64(t.attr(k, "ilvl") ?? "9") ?? 9; if n < 9 { out[n] = word_step(t, k) } }; k = t.next(k) }
+    out
+}
+priv fn word_step(t: Tree, level: u32) -> Step { Step { from: std.num.parse_u64(t.val(level, "start") ?? "1") ?? 1, how: t.val(level, "numFmt") ?? "decimal", text: t.val(level, "lvlText") ?? "" } }
+
+/// What stands in front of an entry: a dash, or its number as Word shows it, such as "2.1" or "(a)".
+priv fn word_mark(mut w: Word, num: str, deep: u64) -> str {
+    let at = std.num.min<u64>(deep, 8)
+    let .Some(list) = w.lists.get_view_str(num) else { return "-" }
+    let how = list.0[at].how.clone()
+    let counts = w.counts.lookup_str(list.1) ?? Vec.filled<u64>(9, 0)
+    // One more than the number, so that 0 means "not used yet".
+    counts[at] = if counts[at] == 0 { list.0[at].from + 1 } else { counts[at] + 1 }
+    for i in at + 1..9 { counts[i] = 0 }
+    for i in 0..at { if counts[i] == 0 { counts[i] = list.0[i].from + 1 } }
+    let out: str = ""
+    let text = std.bytes.of_str(list.0[at].text)
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '%' && i + 1 < text.len() && text[i + 1] >= '1' && text[i + 1] <= '9' {
+            let l = (text[i + 1] - '1').to_u64()
+            out.push(counted(counts[l] - 1, if l == at { how } else { list.0[l].how }))
+            i += 2
+        } else {
+            let end = i + 1
+            while end < text.len() && text[end] != '%' { end += 1 }
+            out.push(std.text.from_utf8_lossy(text[i..end]))
+            i = end
+        }
+    }
+    let share = list.1.clone()
+    w.counts.insert(move share, move counts)
+    if how == "bullet" || out.trim().is_empty() { "-" } else { out.trim() }
+}
+/// A number the way lists write it.
+pub fn counted(n: u64, how: str) -> str {
+    match how {
+        "lowerLetter" => letters(n, 'a')
+        "upperLetter" => letters(n, 'A')
+        "lowerRoman" => std.text.ascii_lower_str(roman(n))
+        "upperRoman" => roman(n)
+        "decimalZero" => if n < 10 { "0$n" } else { "$n" }
+        "ordinal" => if n % 100 / 10 != 1 && n % 10 == 1 { "${n}st" } else if n % 100 / 10 != 1 && n % 10 == 2 { "${n}nd" } else if n % 100 / 10 != 1 && n % 10 == 3 { "${n}rd" } else { "${n}th" }
+        _ => "$n"
+    }
+}
+priv fn letters(n: u64, first: u8) -> str {
+    if n == 0 { return "" }
+    // After z comes aa, then bb.
+    let out: str = ""
+    for _ in 0..std.num.min<u64>((n - 1) / 26 + 1, 8) { out.push_byte(first + ((n - 1) % 26).to_u8()) }
+    out
+}
+priv fn roman(n: u64) -> str {
+    if n == 0 || n > 3999 { return "$n" }
+    let out: str = ""
+    let left = n
+    for (v, s) in [(1000u64, "M"), (900u64, "CM"), (500u64, "D"), (400u64, "CD"), (100u64, "C"), (90u64, "XC"), (50u64, "L"), (40u64, "XL"), (10u64, "X"), (9u64, "IX"), (5u64, "V"), (4u64, "IV"), (1u64, "I")] {
+        while left >= v { out.push(s); left -= v }
+    }
+    out
+}
+
+test "counts the way lists do" {
+    assert counted(4, "lowerRoman") == "iv" && counted(1994, "upperRoman") == "MCMXCIV"
+    assert counted(3, "lowerLetter") == "c" && counted(28, "upperLetter") == "BB"
+    assert counted(22, "ordinal") == "22nd" && counted(11, "ordinal") == "11th" && counted(7, "decimal") == "7"
+}

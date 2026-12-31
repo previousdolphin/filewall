@@ -1,0 +1,9 @@
+/// The same reader for the web app and for Cloudflare, as WebAssembly.
+Package {
+    name: "wall.web"
+    version: "0.1.0"
+    entry: "wall.web.root"
+    deps: [Dep { name: "wall.read", caps: [] }]
+    caps: []
+    ffi: Ffi { symbols: ["wall_*"] }
+}

@@ -1,0 +1,47 @@
+namespace wall.read
+
+/// What sort of document a file is.
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Markdown, Word, Sheet, Slides, Page, Book, Pdf, Rich, Mail, Picture, Other }
+
+/// A document as clean text, in the pieces it naturally has: sheets, slides, pages or chapters.
+pub struct Doc {
+    pub kind: Kind
+    pub title: str = ""
+    pub parts: Vec<Part>
+    /// What a reader should know about this text, such as "Deleted words of the tracked changes are left out."
+    pub notes: Vec<str> = []
+}
+
+pub struct Part { pub name: str, pub text: str }
+
+/// Why a document couldn't be read, in words for a person.
+@derive(Eq, Show)
+pub enum Error {
+    /// Nobody here reads this kind of file yet.
+    Unknown
+    /// It is protected with a password.
+    Locked
+    /// The file is broken or cut short.
+    Damaged
+    /// It has no text in it, such as a scan.
+    Empty
+    /// It would unpack into more than is reasonable.
+    TooBig
+}
+
+pub fn Error.say(e: Error) -> str {
+    match e {
+        .Unknown => "This kind of file can't be read as text yet."
+        .Locked => "It is protected with a password."
+        .Damaged => "The file is damaged or incomplete."
+        .Empty => "There is no text in it. It may be a scan or a picture."
+        .TooBig => "It is too big to read."
+    }
+}
+
+/// The most text taken from one document.
+pub const MOST_TEXT: u64 = 24_000_000
+
+pub fn Doc.one(kind: Kind, move text: str) -> Doc { Doc { kind, parts: [Part { name: "", text: move text }] } }
+pub fn Doc.len(d: Doc) -> u64 { let n: u64 = 0; for p in d.parts { n += p.text.len() }; n }

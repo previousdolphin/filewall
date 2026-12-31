@@ -1,0 +1,64 @@
+namespace wall.gate
+
+priv const SETUP: str = "{\"version\":\"1\",\"about\":\"A wall.\",\"tools\":[{\"name\":\"search\",\"title\":\"Search\",\"about\":\"Finds.\",\"level\":0,\"changes\":false,\"args\":[{\"name\":\"query\",\"kind\":\"text\",\"about\":\"the words\",\"need\":true},{\"name\":\"most\",\"kind\":\"number\",\"about\":\"how many\",\"need\":false}]},{\"name\":\"edit\",\"title\":\"Edit\",\"about\":\"Changes.\",\"level\":2,\"changes\":true,\"args\":[]}]}"
+
+priv fn ready(level: u32) -> Gate fails { mcp.Error, std.json.Bad } {
+    let g = Gate.open(std.bytes.of_str(SETUP), level)?
+    g.hear("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
+    g.hear("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    g
+}
+priv fn said(mut g: Gate) -> str {
+    let s = std.text.from_utf8_slice(g.waits()) catch { _ => "" }
+    g.taken()
+    s
+}
+
+test "says who it is and lists what is allowed" {
+    let g = ready(0)?
+    assert said(mut g).contains("\"filewall\"")
+    g.hear("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    let s = said(mut g)
+    assert s.contains("\"search\"")
+    assert s.contains("\"required\":[\"query\"]")
+    assert !s.contains("\"edit\"")
+}
+test "a call goes through and comes back" {
+    let g = ready(0)?
+    let _ = said(mut g)
+    g.hear("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"salt\"}}}")
+    assert said(mut g) == "C1\tsearch\t{\"query\":\"salt\"}\n"
+    assert g.answer(1, true, "Two.")
+    assert said(mut g).contains("\"Two.\"")
+    assert !g.answer(1, true, "Again.")
+}
+test "what isn't allowed never reaches the app" {
+    let g = ready(0)?
+    let _ = said(mut g)
+    g.hear("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"edit\",\"arguments\":{}}}")
+    let s = said(mut g)
+    assert s.starts_with("S")
+    assert s.contains("isError")
+    assert !s.contains("\nC")
+    g.allow(2)?
+    assert said(mut g).contains("list_changed")
+    g.hear("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"edit\",\"arguments\":{}}}")
+    assert said(mut g).starts_with("C1\tedit")
+}
+test "wrong arguments are explained" {
+    let g = ready(0)?
+    let _ = said(mut g)
+    g.hear("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{}}}")
+    assert said(mut g).contains("query is missing")
+    g.hear("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":5}}}")
+    assert said(mut g).contains("has to be text")
+    g.hear("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"a\",\"path\":\"/etc\"}}}")
+    assert said(mut g).contains("doesn't know")
+}
+test "nonsense doesn't break it" {
+    let g = ready(0)?
+    for m in ["", "{", "[]", "null", "{\"jsonrpc\":\"2.0\"}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}"] { g.hear(m) }
+    let _ = said(mut g)
+    g.hear("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}")
+    assert said(mut g).contains("\"id\":9")
+}

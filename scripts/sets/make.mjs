@@ -1,0 +1,11 @@
+// node scripts/sets/make.mjs <folder with the textures> [names] : draws the sets into src/sets.
+// The textures are from polyhaven.com (CC0): for each name in sets.ts, <name>_d.jpg, _n.jpg and _r.jpg at 1k.
+import { buildSync } from "esbuild"; import { chromium } from "playwright-core"; import { createServer } from "node:http"; import { mkdirSync, readFileSync, writeFileSync } from "node:fs"; import { join } from "node:path";
+const here = import.meta.dirname, tex = process.argv[2], out = process.env.OUT ?? join(here, "../../src/sets"), px = Number(process.env.PX ?? 1.5), lights = Number(process.env.LIGHTS ?? 90);
+if (!tex) throw new Error("Say where the textures are.");
+const js = buildSync({ stdin: { contents: `import { build, PLANS } from ${JSON.stringify(join(here, "sets.ts"))}; window.names = Object.keys(PLANS); window.draw = async (n, px, l) => (await build(n, px, l)).toDataURL("image/webp", 0.86);`, resolveDir: here, loader: "ts" }, bundle: true, write: false }).outputFiles[0].text;
+const sv = createServer((q, r) => { if (q.url === "/x.js") r.end(js); else if (q.url.startsWith("/tex/")) try { r.end(readFileSync(join(tex, q.url.slice(5).replace(/[^\w.]/g, "")))); } catch { r.statusCode = 404; r.end(); } else { r.setHeader("content-type", "text/html"); r.end("<!doctype html><script src=/x.js></script>"); } }).listen(0); await new Promise((k) => sv.once("listening", k));
+const b = await chromium.launch({ channel: "chrome", args: ["--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist"] }).catch(() => chromium.launch()), p = await b.newPage(); p.on("pageerror", (e) => console.log("ERR", e.message)); p.on("console", (m) => m.type() === "error" && console.log(m.text().slice(0, 300))); await p.goto(`http://127.0.0.1:${sv.address().port}/`);
+mkdirSync(out, { recursive: true });
+for (const n of process.argv[3] ? process.argv[3].split(",") : await p.evaluate(() => window.names)) { const t = Date.now(), d = Buffer.from((await p.evaluate(([n, px, l]) => window.draw(n, px, l), [n, px, lights])).split(",")[1], "base64"); writeFileSync(join(out, `${n}.webp`), d); console.log(n, Math.round(d.length / 1024), "KB", Date.now() - t, "ms"); }
+await b.close(); sv.close();

@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "target": "es2024", "module": "esnext", "moduleResolution": "bundler", "lib": ["es2024", "dom", "dom.iterable", "webworker.importscripts"],
+    "jsx": "react-jsx", "strict": true, "noUncheckedIndexedAccess": true, "noEmit": true, "skipLibCheck": true,
+    "allowImportingTsExtensions": true, "erasableSyntaxOnly": true, "verbatimModuleSyntax": true, "types": ["node", "vite/client"]
+  },
+  "include": ["src", "shared", "desktop", "test"]
+}

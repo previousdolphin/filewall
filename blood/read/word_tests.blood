@@ -1,0 +1,15 @@
+namespace wall.read
+
+/// Reads every Word file of the samples that come with the project.
+test "reads the sample Word files" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        for e in std.sys.Fs.list("../sample")? {
+            if !e.name.ends_with(".docx") { continue }
+            let d = word(std.sys.Fs.read("../sample/${e.name}")?)?
+            seen += 1
+            assert d.len() > 200
+        }
+        assert seen > 0
+    }
+}

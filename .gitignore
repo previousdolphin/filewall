@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-desktop/
+app/
+.cloudflare/
+.wrangler/
+.dev.vars*
+.env*
+.wall-key
+.DS_Store

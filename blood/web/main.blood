@@ -1,0 +1,16 @@
+namespace wall.web
+
+/// Reads a Word file and leaves its clean text in `out`. Answers the length of the text, or a number above 4,000,000,000 when it can't:
+/// 1 unknown, 2 locked, 3 damaged, 4 empty, 5 too big, 9 no room in `out`.
+@export("wall_word") pub fn wall_word(data: [u8], mut out: [u8]) -> u32 {
+    match try wall.read.word(data) {
+        .Ok(d) => {
+            let text = d.parts[0].text
+            let b = std.bytes.of_str(text)
+            if b.len() > out.len() { return 4_000_000_009 }
+            for i in 0..b.len() { out[i] = b[i] }
+            b.len().to_u32()
+        }
+        .Err(e) => 4_000_000_000 + (match e { .Unknown => 1, .Locked => 2, .Damaged => 3, .Empty => 4, .TooBig => 5 })
+    }
+}

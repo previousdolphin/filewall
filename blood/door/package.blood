@@ -1,0 +1,8 @@
+/// The door: what models come in through. So far it only reads one document and prints it as clean text.
+Package {
+    name: "wall.door"
+    version: "0.1.0"
+    entry: "wall.door.main"
+    deps: [Dep { name: "wall.read", caps: [] }]
+    caps: [.Fs, .Stdio, .Env]
+}

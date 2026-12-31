@@ -1,0 +1,340 @@
+// What agents on this computer can do with the wall. Off until the person turns it on. The person says which folders,
+// and whether agents may only look, have to ask each time, or may change files. Everything is written down and can be
+// taken back, and nothing can be deleted.
+import { boxOf, CLOSED, isShut, likeOf, SETS, toBox, toSet } from "../shared/things.ts";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import * as path from "node:path";
+import { createInterface } from "node:readline";
+import { sha256 } from "../shared/disk.ts";
+import type { Hub } from "../shared/hub.ts";
+import { insights, sameFiles } from "../shared/insights.ts";
+import { baseOf, canEdit, cleanPath, dirOf, extOf, kindOf, titleOf } from "../shared/paths.ts";
+import { shapeGuide, wrongShape } from "../shared/shape.ts";
+import { readText } from "../shared/text.ts";
+import { type Level, toolNamed } from "../shared/tools.ts";
+import type { Doc } from "../shared/types.ts";
+import { type FromBridge, keyFile, meeting, type ToBridge } from "./bridge.ts";
+
+export interface Allowed { on: boolean; level: Level; /** Paths that begin with the id of a storage. Empty means everything on the wall. */ folders: string[] }
+interface Undo { moves?: { id: string; from: string; to: string }[]; wrote?: { id: string; before: string; after: string }; made?: string }
+export interface Entry { n: number; at: number; by: string; say: string; undo?: Undo; undone?: boolean }
+export interface AgentsNow extends Allowed { here: string[]; log: { n: number; at: number; by: string; say: string; can: boolean; undone: boolean }[]; areas: { path: string; name: string }[] }
+
+export interface Around {
+  data: string;
+  hub(): Hub | null;
+  find(q: string): { id: string; n: number }[];
+  /** The words of a document that was read before. */
+  words(id: string): string | undefined;
+  /** Word files as clean text, by the reader in Blood. */
+  word(bytes: Uint8Array): string | null;
+  /** Asks the window, which knows what the person sees. */
+  ask(what: "where" | "show" | "group" | "layout" | "shape" | "puzzle" | "dress" | "look" | "allow", by: string, data: unknown, ms?: number): Promise<unknown>;
+  changed(): void;
+  /** An agent has changed something, and the person should hear of it. */
+  did(by: string, say: string, n: number, can: boolean): void;
+}
+type Args = Record<string, unknown>;
+class No extends Error {}
+const ASIDE = "Set aside", PART = 60_000, MOST = 500;
+
+export class Agents {
+  allowed: Allowed;
+  private o: Around;
+  private server: Server | null = null;
+  private here = new Map<Socket, string>();
+  private log: Entry[] = [];
+  private key = "";
+
+  constructor(o: Around, allowed: Partial<Allowed> | undefined) {
+    this.o = o;
+    this.allowed = { on: allowed?.on === true, level: allowed?.level === 1 || allowed?.level === 2 ? allowed.level : 0, folders: Array.isArray(allowed?.folders) ? allowed.folders.map(String) : [] };
+    try { this.log = (JSON.parse(readFileSync(this.logFile, "utf8")) as Entry[]).slice(-MOST); } catch { /* the first time */ }
+  }
+  private get logFile() { return path.join(this.o.data, "agents.json"); }
+
+  now(): AgentsNow {
+    const hub = this.o.hub(), areas = new Map<string, string>();
+    for (const p of hub?.places ?? []) { areas.set(`${p.id}/`, p.name); for (const d of p.docs.values()) if (!d.gone && d.path.includes("/")) { const top = d.path.slice(0, d.path.indexOf("/")); areas.set(`${p.id}/${top}/`, `${p.name}/${top}`); } }
+    return { ...this.allowed, here: [...new Set(this.here.values())], log: this.log.slice(-60).reverse().map((e) => ({ n: e.n, at: e.at, by: e.by, say: e.say, can: !!e.undo && !e.undone, undone: !!e.undone })), areas: [...areas].map(([p, name]) => ({ path: p, name })).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 300) };
+  }
+  async set(to: Partial<Allowed>): Promise<void> {
+    if (typeof to.on === "boolean") this.allowed.on = to.on;
+    if (to.level === 0 || to.level === 1 || to.level === 2) this.allowed.level = to.level;
+    if (Array.isArray(to.folders)) this.allowed.folders = to.folders.map(String).slice(0, 300);
+    if (this.allowed.on) await this.start(); else this.stop();
+    for (const s of this.here.keys()) this.tell(s, { level: this.allowed.level });
+    this.o.changed();
+  }
+
+  // ── Coming in ─────────────────────────────────────────────────────────────
+
+  async start(): Promise<void> {
+    if (this.server || !this.allowed.on) return;
+    const at = meeting(this.o.data), server = (this.server = createServer((s) => this.meet(s)));
+    this.key = randomBytes(32).toString("hex");
+    if (process.platform !== "win32") rmSync(at, { force: true });
+    writeFileSync(keyFile(this.o.data), this.key, { mode: 0o600 }); chmodSync(keyFile(this.o.data), 0o600);
+    await new Promise<void>((ok, no) => { server.once("error", no); server.listen(at, ok); });
+    if (process.platform !== "win32") chmodSync(at, 0o600);
+  }
+  stop(): void { for (const s of this.here.keys()) s.destroy(); this.here.clear(); this.server?.close(); this.server = null; if (process.platform !== "win32") rmSync(meeting(this.o.data), { force: true }); rmSync(keyFile(this.o.data), { force: true }); }
+  private tell(s: Socket, m: ToBridge) { if (!s.destroyed) s.write(`${JSON.stringify(m)}\n`); }
+
+  private meet(s: Socket): void {
+    s.setEncoding("utf8");
+    const dropped = new Set<number>(), late = setTimeout(() => { if (!this.here.has(s)) s.destroy(); }, 5000);
+    s.on("error", () => {}).on("close", () => { clearTimeout(late); if (this.here.delete(s)) this.o.changed(); });
+    createInterface({ input: s }).on("error", () => {}).on("line", (line) => {
+      let m: FromBridge;
+      try { m = JSON.parse(line) as FromBridge; } catch { s.destroy(); return; }
+      if ("hello" in m) {
+        const a = Buffer.from(String(m.key)), b = Buffer.from(this.key);
+        if (a.length !== b.length || !timingSafeEqual(a, b)) { s.destroy(); return; }
+        this.here.set(s, String(m.hello).slice(0, 40)); this.tell(s, { level: this.allowed.level }); this.o.changed();
+      } else if (!this.here.has(s)) s.destroy();
+      else if ("by" in m) { this.here.set(s, String(m.by).slice(0, 40)); this.o.changed(); }
+      else if ("cancel" in m) dropped.add(m.cancel);
+      else { const { call, tool, args } = m; void this.call(this.here.get(s)!, tool, args).then((r) => { if (!dropped.delete(call)) this.tell(s, { call, ...r }); }); }
+    });
+  }
+
+  /** One call. Whatever goes wrong comes back as words that help. */
+  async call(by: string, name: string, args: Args): Promise<{ good: boolean; text: string }> {
+    try {
+      const t = toolNamed(name);
+      if (!t || !Object.hasOwn(this.tools, name)) throw new No("There is no such tool.");
+      if (!this.allowed.on) throw new No("The person has turned agents off.");
+      if (t.level > this.allowed.level) throw new No("The person lets agents look, but not change anything. They can allow it in FileWall, under Agents.");
+      if (!this.o.hub()?.places.length) throw new No("No wall is open in FileWall.");
+      const r = await this.tools[name]!(args, by);
+      return { good: true, text: typeof r === "string" ? r : JSON.stringify(r) };
+    } catch (e) { return { good: false, text: e instanceof Error ? e.message : String(e) }; }
+  }
+
+  // ── What they may see ─────────────────────────────────────────────────────
+
+  private hub(): Hub { return this.o.hub()!; }
+  private inside(part: string, p: string): boolean { return !this.allowed.folders.length || this.allowed.folders.some((f) => `${part}/${p}`.startsWith(f)); }
+  private docs(): Doc[] { return this.hub().places.flatMap((p) => p.live().filter((d) => this.inside(p.id, d.path)).map((d) => ({ ...d, part: p.id }))); }
+  private doc(id: unknown): Doc { const p = typeof id === "string" ? this.hub().of(id) : undefined, d = p?.docs.get(id as string); if (!p || !d || d.gone || !this.inside(p.id, d.path)) throw new No(`There is no document with the id ${String(id).slice(0, 60)}. Take ids from search or list_folder.`); return { ...d, part: p.id }; }
+  private nameOf(part: string): string { return this.hub().held.get(part)!.place.name; }
+  private pathOf(d: Doc): string { return `${this.nameOf(d.part!)}/${d.path}`; }
+  private short = (d: Doc) => ({ id: d.id, title: titleOf(d.path), path: this.pathOf(d), changed: d.at ? new Date(d.at).toISOString().slice(0, 10) : undefined });
+  /** "Storage/Folder/Name.md" as a storage and a path in it. */
+  private place(full: unknown): { part: string; path: string } {
+    const s = String(full).trim().replace(/^\/+/, ""), all = this.hub().places, p = all.filter((q) => s === q.name || s.startsWith(`${q.name}/`)).sort((a, b) => b.name.length - a.name.length)[0] ?? (all.length === 1 ? all[0] : undefined);
+    if (!p) throw new No(`Begin with the name of a storage: ${all.map((q) => q.name).join(", ")}.`);
+    const rel = s === p.name ? "" : s.startsWith(`${p.name}/`) ? s.slice(p.name.length + 1) : s;
+    if (rel.split("/").some((q) => q === ".." || q.startsWith("."))) throw new No("A path can't leave its storage or lead to hidden files.");
+    return { part: p.id, path: rel };
+  }
+  private target(full: unknown): { part: string; path: string } {
+    const t = this.place(full);
+    if (!t.path) throw new No("The name of the file is missing.");
+    // Folders that are there keep their names, whatever is in them.
+    const dirs = new Set(this.docs().filter((d) => d.part === t.part).flatMap((d) => { const out = []; for (let q = dirOf(d.path); q; q = dirOf(q)) out.push(q); return out; }));
+    t.path = cleanPath(t.path, (dir) => dirs.has(dir));
+    if (!this.inside(t.part, t.path)) throw new No("That folder isn't one the person has given to agents.");
+    return t;
+  }
+  private taken(part: string, p: string, but?: string): boolean { const low = p.toLowerCase(); return [...this.hub().held.get(part)!.place.docs.values()].some((d) => !d.gone && d.id !== but && d.path.toLowerCase() === low); }
+
+  // ── Changing ──────────────────────────────────────────────────────────────
+
+  /** With "ask first" the person sees what is about to happen and says yes or no. */
+  private async may(by: string, title: string, lines: string[]): Promise<void> {
+    if (this.allowed.level >= 2) return;
+    const said = await this.o.ask("allow", by, { title, lines: lines.slice(0, 200) }, 110_000).catch(() => null);
+    if (said === true) return;
+    throw new No(said === false ? "The person said no. Ask them what they would like instead." : "The person hasn't answered yet. Tell them that FileWall is asking, then try again.");
+  }
+  private note(by: string, say: string, undo?: Undo): number {
+    const n = (this.log.at(-1)?.n ?? 0) + 1;
+    this.log = [...this.log, { n, at: Date.now(), by, say, undo }].slice(-MOST);
+    void this.save(); this.o.changed();
+    if (by !== "You") this.o.did(by, say, n, !!undo);
+    return n;
+  }
+  private saving: Promise<void> = Promise.resolve();
+  /** Settles when everything is written down. */
+  saved(): Promise<void> { return this.saving.catch(() => {}); }
+  private save(): Promise<void> { return (this.saving = this.saving.catch(() => {}).then(async () => { await fs.writeFile(`${this.logFile}.tmp`, JSON.stringify(this.log), { mode: 0o600 }); await fs.rename(`${this.logFile}.tmp`, this.logFile); })); }
+
+  private async move(by: string, moves: { d: Doc; to: { part: string; path: string } }[], say: string): Promise<{ done: number; change: number }> {
+    await this.hub().patch(moves.map(({ d, to }) => ({ id: d.id, path: to.path })), []);
+    // Where they really are now. A storage may have had a reason to choose another name.
+    const did = moves.map(({ d }) => ({ id: d.id, from: d.path, to: this.hub().of(d.id)?.docs.get(d.id)?.path ?? d.path })).filter((m) => m.from !== m.to);
+    if (!did.length) throw new No("Nothing was moved. The storage didn't allow it.");
+    return { done: did.length, change: this.note(by, say, { moves: did }) };
+  }
+
+  /** Takes a change back, if nothing has happened to those files since. */
+  async undo(n?: number, by = "You"): Promise<string> {
+    const e = n === undefined ? this.log.findLast((q) => q.undo && !q.undone) : this.log.find((q) => q.n === n);
+    if (!e?.undo) throw new No(n === undefined ? "There is nothing to undo." : `Change ${n} can't be undone.`);
+    if (e.undone) throw new No(`Change ${e.n} was undone before.`);
+    const hub = this.hub(), { moves, wrote, made } = e.undo, live = (id: string) => { const d = hub.of(id)?.docs.get(id); return d && !d.gone ? d : undefined; };
+    if (moves) {
+      const back = moves.filter((m) => live(m.id)?.path === m.to && !this.taken(hub.of(m.id)!.id, m.from, m.id));
+      if (!back.length) throw new No("Those files have been moved again since, or something else is in their place.");
+      await hub.patch(back.map((m) => ({ id: m.id, path: m.from })), []);
+    }
+    if (wrote) {
+      const { bytes, stamp } = await hub.read(wrote.id);
+      if ((await sha256(bytes)) !== wrote.after) throw new No("Someone has written in it since. Earlier versions, in the menu of the document, has the old text.");
+      await hub.write(wrote.id, await hub.readVersion(wrote.id, wrote.before), stamp);
+    }
+    // Even what an agent made is only set aside. Someone may have written in it.
+    if (made) { const d = live(made); if (!d) throw new No("It isn't on the wall any more."); await hub.patch([{ id: made, path: `${ASIDE}/${baseOf(d.path)}` }], []); }
+    e.undone = true;
+    this.note(by, `Undid: ${e.say}`);
+    return `Undone: ${e.say}`;
+  }
+
+  // ── The tools ─────────────────────────────────────────────────────────────
+
+  private tools: Record<string, (a: Args, by: string) => Promise<unknown>> = {
+    overview: async () => {
+      const docs = this.docs(), kinds: Record<string, number> = {}, folders = new Map<string, number>();
+      for (const d of docs) { const k = extOf(d.path) || "other"; kinds[k] = (kinds[k] ?? 0) + 1; for (let q = dirOf(this.pathOf(d)); q; q = dirOf(q)) if (q.split("/").length <= 3) folders.set(q, (folders.get(q) ?? 0) + 1); }
+      return { storages: this.hub().parts().map((p) => ({ name: p.name, documents: docs.filter((d) => d.part === p.id).length, state: p.state })), documents: docs.length, kinds, folders: [...folders].sort((a, b) => b[1] - a[1]).slice(0, 80).map(([p, n]) => ({ path: p, documents: n })), worth_a_look: insights(docs, []).map((i) => ({ what: i.title, about: i.about, documents: i.ids.length, for_example: i.ids.slice(0, 5).map((id) => this.pathOf(docs.find((d) => d.id === id)!)) })), newest: [...docs].sort((a, b) => b.at - a.at).slice(0, 12).map(this.short), you_may: ["look", "suggest changes, and the person is asked each time", "change files"][this.allowed.level] };
+    },
+    list_folder: async (a) => {
+      const docs = this.docs(), from = Math.max(0, Math.floor(Number(a.from) || 0));
+      if (!a.folder) return { folders: [...new Set(docs.map((d) => this.nameOf(d.part!)))] };
+      const { part, path: dir } = this.place(a.folder), inside = docs.filter((d) => d.part === part && (!dir || d.path.startsWith(`${dir}/`)));
+      if (!inside.length) throw new No("There is nothing in that folder, or no such folder.");
+      const rest = inside.map((d) => ({ d, rel: dir ? d.path.slice(dir.length + 1) : d.path })), own = rest.filter((q) => !q.rel.includes("/")).map((q) => q.d).sort((x, y) => x.path.localeCompare(y.path, undefined, { numeric: true }));
+      return { folders: from ? [] : [...new Set(rest.filter((q) => q.rel.includes("/")).map((q) => q.rel.slice(0, q.rel.indexOf("/"))))].sort(), documents: own.slice(from, from + 200).map(this.short), ...(own.length > from + 200 ? { go_on_from: from + 200 } : {}) };
+    },
+    search: async (a) => {
+      const q = String(a.query).trim(), docs = new Map(this.docs().map((d) => [d.id, d])), low = q.toLowerCase(), hits = new Map<string, number>();
+      if (!q) throw new No("What should it look for?");
+      for (const d of docs.values()) if (d.path.toLowerCase().includes(low)) hits.set(d.id, titleOf(d.path).toLowerCase().includes(low) ? 1000 : 500);
+      for (const f of this.o.find(q)) if (docs.has(f.id)) hits.set(f.id, (hits.get(f.id) ?? 0) + Math.max(1, f.n));
+      const best = [...hits].sort((x, y) => y[1] - x[1]).slice(0, 40), re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+"), "i");
+      return { results: best.map(([id]) => { const d = docs.get(id)!, t = this.o.words(id) ?? "", at = t.search(re); return { id, title: titleOf(d.path), url: this.url(d), path: this.pathOf(d), ...(at >= 0 ? { text: t.slice(Math.max(0, at - 90), at + 160).replace(/\s+/g, " ").trim() } : {}) }; }), ...(hits.size > 40 ? { more: hits.size - 40 } : {}) };
+    },
+    fetch: async (a) => {
+      const d = this.doc(a.id), text = await this.text(d), from = Math.max(0, Math.floor(Number(a.from) || 0)), part = text.slice(from, from + PART);
+      return { id: d.id, title: titleOf(d.path), text: part || "FileWall has no text for this file. It may be a picture, a recording or a scan.", url: this.url(d), metadata: { path: this.pathOf(d), kind: extOf(d.path), size: d.size, changed: d.at ? new Date(d.at).toISOString() : null, letters: text.length, ...(text.length > from + PART ? { go_on_from: from + PART } : {}) } };
+    },
+    looking_at: async (_, by) => {
+      const w = (await this.o.ask("where", by, null)) as { seen: string[]; selected: string[]; open: string | null }, name = (ids: string[]) => ids.flatMap((id) => { try { return [this.short(this.doc(id))]; } catch { return []; } });
+      return { in: name(w.open ? [w.open] : [])[0] ?? null, selected: name(w.selected.slice(0, 100)), on_screen: name(w.seen.slice(0, 60)) };
+    },
+    show: async (a, by) => { const d = this.doc(a.id); await this.o.ask("show", by, d.id); return `${titleOf(d.path)} is on the person's screen.`; },
+    duplicates: async () => {
+      const docs = this.docs(), { sets, left } = await sameFiles(docs, async (d) => sha256((await this.hub().read(d.id)).bytes)), by = new Map(docs.map((d) => [d.id, d]));
+      return { duplicates: sets.slice(0, 100).map((s) => ({ size: by.get(s[0]!)!.size, documents: s.map((id) => this.short(by.get(id)!)) })), ...(sets.length > 100 ? { more: sets.length - 100 } : {}), ...(left ? { not_compared: left } : {}) };
+    },
+    get_look: async (_, by) => this.o.ask("look", by, null),
+    try_look: async (a, by) => {
+      const r = (await this.o.ask("look", by, String(a.look))) as { ok: boolean; notes: string[] };
+      if (!r.ok) throw new No(r.notes.join("\n"));
+      return { shown: true, say: "The person sees it now and can keep it or undo it.", ...(r.notes.length ? { could_be_better: r.notes } : {}) };
+    },
+
+    create_document: async (a, by) => {
+      const t = this.target(a.path), text = String(a.text);
+      if (!/\.(md|markdown|txt)$/i.test(t.path)) throw new No("It can make Markdown and text files. End the name with .md or .txt.");
+      if (this.taken(t.part, t.path)) throw new No("There is a file of that name already. Choose another name, or edit that one.");
+      if (text.length > 5_000_000) throw new No("That is too long for one document.");
+      const where = `${this.nameOf(t.part)}/${t.path}`;
+      await this.may(by, `create ${where}`, text.split("\n").slice(0, 40));
+      const d = await this.hub().create(t.path, new TextEncoder().encode(text), null, t.part);
+      return { id: d.id, path: `${this.nameOf(t.part)}/${d.path}`, change: this.note(by, `Created ${titleOf(d.path)}`, { made: d.id }) };
+    },
+    edit_document: async (a, by) => {
+      const d = this.doc(a.id), find = String(a.find).replace(/\r\n?/g, "\n"), put = String(a.replace).replace(/\r\n?/g, "\n"), kind = kindOf(d.path);
+      if (!canEdit(d.path) || kind === "docx") throw new No(kind === "docx" ? "Word files can't be edited by agents yet. You could put your version in a new Markdown document next to it." : "That kind of file can't be edited here.");
+      if (!find) throw new No("The passage to find is empty.");
+      const { bytes, stamp } = await this.hub().read(d.id), f = readText(bytes), n = f.text.split(find).length - 1;
+      if (!n) throw new No("That passage isn't in the document. Fetch it again and copy the passage exactly.");
+      if (n > 1 && a.all !== true) throw new No(`That passage is there ${n} times. Take a longer one, or set all.`);
+      await this.may(by, `edit ${this.pathOf(d)}${n > 1 ? `, in ${n} places` : ""}`, [...find.split("\n").slice(0, 60).map((l) => `- ${l}`), ...put.split("\n").slice(0, 60).map((l) => `+ ${l}`)]);
+      const next = f.encode(f.text.split(find).join(put)), before = await sha256(bytes), w = await this.hub().write(d.id, next, stamp);
+      if (w.copied) return { id: w.id, say: `The person changed it at the same moment, so your version is a new document next to it: ${baseOf(w.copied)}.`, change: this.note(by, `Edited ${titleOf(d.path)}, as a copy`, { made: w.id }) };
+      return { id: d.id, replaced: n, change: this.note(by, `Edited ${titleOf(d.path)}`, { wrote: { id: d.id, before, after: await sha256(next) } }) };
+    },
+    move_documents: async (a, by) => {
+      const moves = (a.moves as string[]).map((m) => { const i = m.indexOf("->"); if (i < 0) throw new No(`Write each one as: id -> Storage/Folder/Name.docx. This isn't: ${m.slice(0, 80)}`); const d = this.doc(m.slice(0, i).trim()), to = this.target(m.slice(i + 2)); return { d, to }; }), wrong: string[] = [], seen = new Set<string>(), leaving = new Set(moves.map((m) => m.d.id));
+      if (!moves.length) throw new No("There is nothing to move.");
+      if (moves.length > 1000) throw new No("At most 1,000 at a time.");
+      for (const { d, to } of moves) {
+        // A name without an ending would no longer open.
+        if (extOf(d.path) && extOf(to.path) !== extOf(d.path)) to.path += `.${baseOf(d.path).split(".").at(-1)}`;
+        const key = `${to.part}/${to.path.toLowerCase()}`;
+        if (to.part !== d.part) wrong.push(`${titleOf(d.path)} can't go to another storage`);
+        else if (seen.has(key)) wrong.push(`Two documents would be called ${to.path}`);
+        else if ([...this.hub().held.get(to.part)!.place.docs.values()].some((q) => !q.gone && q.id !== d.id && !leaving.has(q.id) && q.path.toLowerCase() === to.path.toLowerCase())) wrong.push(`${to.path} is there already`);
+        seen.add(key);
+      }
+      if (wrong.length) throw new No(`Nothing was moved. ${wrong.slice(0, 20).join(". ")}.`);
+      const lines = moves.map(({ d, to }) => `${d.path}  →  ${to.path}`);
+      if (a.only_check === true) return { would_move: moves.length, moves: lines };
+      const say = moves.length === 1 ? `move ${moves[0]!.d.path} to ${moves[0]!.to.path}` : `move or rename ${moves.length} documents`;
+      await this.may(by, say, lines);
+      return this.move(by, moves, moves.length === 1 ? `Moved ${titleOf(moves[0]!.d.path)} to ${moves[0]!.to.path}` : `Moved or renamed ${moves.length} documents`);
+    },
+    set_aside: async (a, by) => {
+      const docs = [...new Set(a.ids as string[])].map((id) => this.doc(id)).filter((d) => !d.path.startsWith(`${ASIDE}/`)), seen = new Set<string>();
+      if (!docs.length) throw new No("They are set aside already.");
+      const moves = docs.map((d) => { let p = `${ASIDE}/${d.path}`; for (let n = 2; this.taken(d.part!, p) || seen.has(`${d.part}/${p.toLowerCase()}`); n++) p = `${ASIDE}/${d.path.replace(/(\.[^./]+)?$/, ` ${n}$1`)}`; seen.add(`${d.part}/${p.toLowerCase()}`); return { d, to: { part: d.part!, path: p } }; });
+      await this.may(by, `set aside ${docs.length === 1 ? titleOf(docs[0]!.path) : `${docs.length} documents`}`, docs.map((d) => d.path));
+      return this.move(by, moves, `Set aside ${docs.length === 1 ? titleOf(docs[0]!.path) : `${docs.length} documents`}`);
+    },
+    group: async (a, by) => {
+      const docs = [...new Set(a.ids as string[])].map((id) => this.doc(id)), name = String(a.name ?? "").trim().slice(0, 80);
+      if (!docs.length) throw new No("Which documents?");
+      await this.may(by, `put ${docs.length} documents side by side${name ? ` as "${name}"` : ""}`, docs.map((d) => titleOf(d.path)));
+      await this.o.ask("group", by, { ids: docs.map((d) => d.id), name, columns: Math.min(60, Math.max(0, Math.floor(Number(a.columns) || 0))) });
+      this.note(by, `Put ${docs.length} documents side by side${name ? `: ${name}` : ""}`);
+      return "They hang side by side now. The person can undo it on the wall.";
+    },
+    layout: async (a, by) => {
+      const ids = Array.isArray(a.ids) && a.ids.length ? (a.ids as string[]).map((id) => this.doc(id).id) : null, dir = !ids && a.folder ? this.place(a.folder) : null, all = ids ?? (dir ? this.docs().filter((d) => d.part === dir.part && (!dir.path || d.path.startsWith(`${dir.path}/`))).map((d) => d.id) : ((await this.o.ask("where", by, null)) as { seen: string[] }).seen.filter((id) => this.docs().some((d) => d.id === id)));
+      if (!all.length) throw new No("There are no documents there. If you didn't say which, the person may be looking at too many at once: give ids or a folder.");
+      return { a_page_is: { w: 816, h: 1096 }, documents: await this.o.ask("layout", by, all.slice(0, 1000)), ...(all.length > 1000 ? { more: all.length - 1000 } : {}), shapes: shapeGuide() };
+    },
+    set_shapes: async (a, by) => {
+      const puzzle = Array.isArray(a.puzzle) ? [...new Set((a.puzzle as string[]).map((id) => this.doc(id).id))] : [], to = (Array.isArray(a.shapes) ? (a.shapes as string[]) : []).map((s) => { const i = s.indexOf("->"); if (i < 0) throw new No(`Write each one as: id -> shape. This isn't: ${s.slice(0, 80)}`); const d = this.doc(s.slice(0, i).trim()), shape = s.slice(i + 2).trim(), wrong = wrongShape(shape); if (wrong) throw new No(`${titleOf(d.path)}: ${wrong}`); return { id: d.id, shape }; });
+      if (!to.length && !puzzle.length) throw new No("Give shapes, or the ids for a puzzle.");
+      const n = to.length + puzzle.length, say = `${n === 1 ? titleOf(this.doc(to[0]?.id ?? puzzle[0]).path) : `${n} documents`}`;
+      await this.may(by, `change the shape of ${say} on the wall`, to.map((t) => `${titleOf(this.doc(t.id).path)}: ${t.shape.slice(0, 60) || "none"}`));
+      if (to.length) await this.o.ask("shape", by, to);
+      const fit = puzzle.length ? await this.o.ask("puzzle", by, puzzle) : 0;
+      this.note(by, `Changed the shape of ${say}`);
+      return { done: n, ...(puzzle.length ? { pieces_that_touch_another: fit } : {}), say: "Only the frames on the wall changed, not the files. The person can undo it on the wall." };
+    },
+    dress_area: async (a, by) => {
+      const ids = (Array.isArray(a.ids) ? (a.ids as string[]) : []).map((id) => this.doc(id).id), pic = (v: string) => { if (likeOf(v)) this.doc(likeOf(v)); return v; };
+      if (!ids.length) throw new No("Give the id of at least one document in the area.");
+      const set = a.backdrop === undefined || a.backdrop === null ? undefined : String(a.backdrop).trim(), box = a.closed === undefined || a.closed === null ? undefined : String(a.closed).trim();
+      if (set === undefined && box === undefined) throw new No("Give a backdrop, a closed view, or both.");
+      if (set && set !== "none" && toSet(pic(set)) !== set) throw new No(`There is no backdrop "${set.slice(0, 40)}". There are: ${Object.keys(SETS).join(", ")}, none, or: like <id of a picture>`);
+      if (box && toBox(pic(boxOf(box))) !== boxOf(box)) throw new No(`An area can't close to "${box.slice(0, 40)}". It can be: ${Object.keys(CLOSED).join(", ")}, or any thing. Add " open" to choose it without closing the area now.`);
+      const say = [set === undefined ? "" : set && set !== "none" ? `put ${SETS[set]?.name ?? "a picture"} behind an area` : "take away the backdrop of an area", box === undefined ? "" : isShut(box) ? "close an area" : "change how an area opens and closes"].filter(Boolean).join(" and ");
+      await this.may(by, `${say} on the wall`, ids.map((i) => titleOf(this.doc(i).path)));
+      const n = await this.o.ask("dress", by, { ids, set, box });
+      this.note(by, say[0]!.toUpperCase() + say.slice(1));
+      return { areas: n, say: "Only the wall changed, not the files. The person can undo it on the wall." };
+    },
+    undo: async (a, by) => {
+      const n = a.number === undefined || a.number === null ? undefined : Number(a.number), e = n === undefined ? this.log.findLast((q) => q.undo && !q.undone) : this.log.find((q) => q.n === n);
+      if (e?.undo) await this.may(by, `undo: ${e.say}`, []);
+      return this.undo(e?.n ?? n, by);
+    },
+  };
+  private url(d: Doc): string { return `filewall://${encodeURIComponent(this.nameOf(d.part!))}/${d.path.split("/").map(encodeURIComponent).join("/")}`; }
+  private async text(d: Doc): Promise<string> {
+    const kind = kindOf(d.path);
+    if (kind === "docx" && d.size < 60e6) try { const t = this.o.word((await this.hub().read(d.id)).bytes); if (t !== null) return t; } catch { /* the words that were read for Find will do */ }
+    if ((kind === "txt" || kind === "md") && !/\.text(bundle|pack)$/i.test(d.path) && d.size < 20e6) return readText((await this.hub().read(d.id)).bytes).text;
+    return this.o.words(d.id) ?? "";
+  }
+}

@@ -1,0 +1,71 @@
+// What the app remembers about a storage between runs: where each window hangs, and what it has read so far.
+// One small database per storage, kept with the app's own files.
+import { mkdirSync, renameSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import type { Facts, GroupRow, Keeper, Row } from "../shared/place.ts";
+import { type Found, INDEX, lookUp } from "../shared/find.ts";
+import type { Skim } from "../shared/skim.ts";
+
+const TABLES = `
+  PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+  CREATE TABLE IF NOT EXISTS facts (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS docs (id TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS groups (id TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
+  ${INDEX}`;
+
+export class SqliteKeeper implements Keeper {
+  private db: DatabaseSync;
+  private say = new Map<string, StatementSync>();
+
+  constructor(file: string) {
+    mkdirSync(dirname(file), { recursive: true });
+    const open = () => { const db = new DatabaseSync(file); db.exec(TABLES); return db; };
+    // A damaged database is put aside. Positions also live beside the documents, so little is lost.
+    try { this.db = open(); } catch { renameSync(file, `${file}.damaged-${Date.now()}`); this.db = open(); }
+  }
+  private q(sql: string): StatementSync { return this.say.get(sql) ?? this.say.set(sql, this.db.prepare(sql)).get(sql)!; }
+  private all<T>(sql: string): T[] { return JSON.parse(`[${(this.q(sql).all() as { v: string }[]).map((r) => r.v).join(",")}]`) as T[]; }
+  /** Several changes that count as one, and take the time of one. */
+  private together(fn: () => void): void { this.db.exec("BEGIN"); try { fn(); this.db.exec("COMMIT"); } catch (e) { this.db.exec("ROLLBACK"); throw e; } }
+
+  load(): Promise<{ facts: Facts; docs: Row[]; groups: GroupRow[] } | null> {
+    const facts = this.all<Facts>("SELECT v FROM facts WHERE k = 'place'")[0];
+    return Promise.resolve(facts ? { facts, docs: this.all<Row>("SELECT v FROM docs"), groups: this.all<GroupRow>("SELECT v FROM groups") } : null);
+  }
+  save({ facts, docs, gone, groups }: { facts?: Facts; docs: Row[]; gone: string[]; groups: GroupRow[] }): void {
+    this.together(() => {
+      if (facts) this.q("INSERT OR REPLACE INTO facts VALUES ('place', ?)").run(JSON.stringify(facts));
+      for (const d of docs) this.q("INSERT OR REPLACE INTO docs VALUES (?, ?)").run(d.id, JSON.stringify(d));
+      for (const g of groups) this.q("INSERT OR REPLACE INTO groups VALUES (?, ?)").run(g.id, JSON.stringify(g));
+      for (const id of gone) { this.q("DELETE FROM docs WHERE id = ?").run(id); this.unskim(id); }
+    });
+  }
+  close(): void { this.db.close(); }
+
+  // ── What was read ─────────────────────────────────────────────────────────
+
+  /** Which documents have been read, and which contents were read. */
+  skimmed(how: number): Map<string, string> { return new Map((this.q("SELECT id, stamp FROM skims WHERE how = ?").all(how) as { id: string; stamp: string }[]).map((r) => [r.id, r.stamp])); }
+  private unskim(id: string): void { const r = this.q("SELECT n FROM skims WHERE id = ?").get(id) as { n: number } | undefined; if (r) { this.q("DELETE FROM words WHERE rowid = ?").run(r.n); this.q("DELETE FROM skims WHERE n = ?").run(r.n); } }
+  keepSkims(list: { id: string; stamp: string; skim: Skim }[], how: number): void {
+    this.together(() => {
+      for (const { id, stamp, skim } of list) {
+        this.unskim(id);
+        const n = this.q("INSERT INTO skims (id, stamp, how, pages, look) VALUES (?, ?, ?, ?, ?)").run(id, stamp, how, skim.pages, skim.look).lastInsertRowid;
+        if (skim.text) this.q("INSERT INTO words (rowid, text) VALUES (?, ?)").run(n, skim.text);
+      }
+    });
+  }
+  looks(ids: string[]): { id: string; pages: number; look: string }[] { const out = []; for (const id of ids) { const r = this.q("SELECT id, pages, look FROM skims WHERE id = ?").get(id); if (r) out.push(r as { id: string; pages: number; look: string }); } return out; }
+
+  /** The same with the words, for handing it on. */
+  skimOf(id: string): { stamp: string; pages: number; look: string; text: string } | undefined { return this.q("SELECT s.stamp, s.pages, s.look, coalesce(w.text, '') AS text FROM skims s LEFT JOIN words w ON w.rowid = s.n WHERE s.id = ?").get(id) as ReturnType<SqliteKeeper["skimOf"]>; }
+  /** Words and how many documents they are in. Only the ones that a few documents share. */
+  terms(): { term: string; doc: number; cnt: number }[] {
+    this.db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS temp.terms USING fts5vocab(main, 'words', 'row')");
+    const { n } = this.q("SELECT count(*) AS n FROM words").get() as { n: number };
+    return this.q("SELECT term, doc, cnt FROM temp.terms WHERE doc BETWEEN 2 AND ? AND length(term) BETWEEN 5 AND 20 ORDER BY cnt DESC LIMIT 4000").all(Math.max(3, Math.ceil(n * 0.35))) as { term: string; doc: number; cnt: number }[];
+  }
+  find(q: string): Found[] { return lookUp(q, (sql, ...given) => this.q(sql).iterate(...given), 4000); }
+}

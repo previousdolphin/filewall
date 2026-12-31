@@ -1,0 +1,53 @@
+namespace wall.read
+
+/// Word, Excel, PowerPoint, OpenDocument and EPUB files are zips with files inside.
+pub struct Pack { priv z: zip.Archive, priv opts: zip.Options }
+
+const MB: u64 = 1_048_576
+
+pub fn Pack.open(data: [u8]) -> Pack fails { Error } {
+    // Office puts a document with a password into this older container.
+    if data.starts_with(b"\xD0\xCF\x11\xE0") { fail .Locked }
+    let opts = zip.Options { max_entries: 60_000, max_archive_bytes: 512 * MB, max_entry_bytes: 1024 * MB, max_inflated_bytes: 8192 * MB, max_inflate_bytes: 256 * MB }
+    let z = zip.Archive.from_bytes_with(data, opts) catch { _ => fail .Damaged }
+    Pack { z: move z, opts }
+}
+pub fn Pack.has(p: Pack, name: str) -> bool { p.z.find(name) is .Some(_) }
+pub fn Pack.names(p: Pack) -> Vec<str> { [e.path.clone() for e in p.z.entries()] }
+/// One of the files inside. A missing one is no failure, because most of them are optional.
+pub fn Pack.bytes(p: Pack, name: str) -> Option<Vec<u8>> fails { Error } {
+    match p.z.find(name) {
+        .Some(at) => .Some(p.z.bytes_at(at, p.opts) catch { _ => fail .Damaged })
+        .None => .None
+    }
+}
+pub fn Pack.tree(p: Pack, name: str) -> Option<Tree> fails { Error } {
+    match p.bytes(name)? { .Some(b) => .Some(Tree.parse(b)?), .None => .None }
+}
+
+/// Where the links of a file inside lead, by their id.
+pub struct Goal { pub to: str, pub kind: str, pub outside: bool }
+pub fn Pack.goals(p: Pack, name: str) -> Map<str, Goal> {
+    let out: Map<str, Goal> = Map.new()
+    let cut = name.rfind("/") ?? 0
+    let dir: str = if cut > 0 { name[..cut].clone() } else { "" }
+    let file: str = if cut > 0 { name[cut + 1..].clone() } else { name.clone() }
+    let at: str = if dir.is_empty() { "_rels/$file.rels" } else { "$dir/_rels/$file.rels" }
+    let .Some(t) = p.tree(at) ?? .None else { return out }
+    let k = t.first(t.child(0, "Relationships"))
+    while k != 0 {
+        if t.attr(k, "Id") is .Some(id) && t.attr(k, "Target") is .Some(to) {
+            let outside = t.attr(k, "TargetMode") == .Some("External")
+            let whole: str = if outside { to.clone() } else if to.starts_with("/") { to[1..].clone() } else { std.path.normalize(std.path.join(dir, to)) }
+            let kind = t.attr(k, "Type") ?? ""
+            out.insert(id.clone(), Goal { to: move whole, kind: kind[(kind.rfind("/") ?? 0)..].clone(), outside })
+        }
+        k = t.next(k)
+    }
+    out
+}
+/// The first link of a kind, such as `/styles`.
+pub fn goal_of(goals: Map<str, Goal>, kind: str) -> Option<str> {
+    for g in goals.values_view() { if g.kind == kind && !g.outside { return .Some(g.to.clone()) } }
+    .None
+}

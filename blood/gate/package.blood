@@ -1,0 +1,10 @@
+/// The gate: speaks MCP with whatever agent has come in, and lets through only what the person allows.
+/// It touches no file and no network. Lines go in, lines come out, and the app does the rest.
+Package {
+    name: "wall.gate"
+    version: "0.1.0"
+    entry: "wall.gate.root"
+    deps: [Dep { name: "mcp", source: .Blood, caps: [] }]
+    caps: []
+    ffi: Ffi { symbols: ["gate_*"] }
+}

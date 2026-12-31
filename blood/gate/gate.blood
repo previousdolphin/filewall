@@ -1,0 +1,190 @@
+namespace wall.gate
+
+/// What a tool wants to be told. `kind` is text, number, yes or list.
+@derive(std.Json)
+pub struct Arg {
+    pub name: str
+    pub kind: str
+    pub about: str
+    pub need: bool
+}
+
+/// A tool as the app describes it. There is one list for the desktop and the cloud, and it is in shared/tools.ts.
+/// `level` is what the person has to allow for it: 0 look, 1 suggest, 2 change.
+@derive(std.Json)
+pub struct Def {
+    pub name: str
+    pub title: str
+    pub about: str
+    pub level: u32
+    /// Changes something in the person's files.
+    pub changes: bool
+    pub args: Vec<Arg>
+}
+
+@derive(std.Json)
+pub struct Setup {
+    pub version: str
+    pub about: str
+    pub tools: Vec<Def>
+}
+
+priv struct Waiting {
+    n: u32
+    id: mcp.CallId
+}
+
+/// One agent that has come in.
+pub struct Gate {
+    priv session: mcp.Session
+    priv defs: Vec<Def>
+    priv level: u32
+    priv waiting: Vec<Waiting>
+    priv next: u32
+    /// What is to be picked up: "S" and a message for the agent, or "C", a number, the tool and what it was told.
+    priv out: std.bytes.Bytes
+}
+
+priv fn kind_of(kind: str) -> str {
+    match kind { "number" => "{\"type\":\"number\"", "yes" => "{\"type\":\"boolean\"", "list" => "{\"type\":\"array\",\"items\":{\"type\":\"string\"}", _ => "{\"type\":\"string\"" }
+}
+
+/// What the agent is told about the arguments, as JSON Schema.
+priv fn schema_of(d: Def) -> str {
+    let s = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{"
+    let need = ""
+    let first = true
+    for a in d.args {
+        if !first { s.push(",") }
+        first = false
+        let name = std.json.encode<str>(a.name)
+        s.push(name)
+        s.push(":")
+        s.push(kind_of(a.kind))
+        s.push(",\"description\":")
+        s.push(std.json.encode<str>(a.about))
+        s.push("}")
+        if a.need {
+            if !need.is_empty() { need.push(",") }
+            need.push(name)
+        }
+    }
+    s.push("}")
+    if !need.is_empty() {
+        s.push(",\"required\":[")
+        s.push(need)
+        s.push("]")
+    }
+    s.push("}")
+    s
+}
+
+/// An agent sees only the tools the person allows. The others answer too, and say what is missing.
+priv fn catalog_of(defs: Vec<Def>, level: u32) -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for d in defs {
+        let t = mcp.Tool.new(d.name.clone(), d.about.clone(), mcp.Schema.parse(schema_of(d))?)
+        t = mcp.Tool.with_title(move t, d.title.clone())
+        t = mcp.Tool.with_annotations(move t, mcp.Tool.Annotations { title: .Some(d.title.clone()), read_only_hint: .Some(!d.changes), destructive_hint: .Some(false), open_world_hint: .Some(false) })
+        if d.level > level { t = mcp.Tool.with_visibility(move t, .Unlisted) }
+        tools.push(move t)
+    }
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+/// Lets an agent in. `setup` is the JSON of `Setup`.
+pub fn Gate.open(setup: [u8], level: u32) -> Gate fails { mcp.Error, std.json.Bad } {
+    let s = std.json.decode_bytes<Setup>(setup)?
+    let config = mcp.Session.Config { instructions: .Some(s.about.clone()), max_message_bytes: 4_000_000, max_in_flight: 16, tool_changes: .Notify, ..mcp.Session.Config.new("filewall", s.version.clone()) }
+    let session = mcp.Session.new(move config, catalog_of(s.tools, level)?)?
+    Gate { session: move session, defs: s.tools.clone(), level, waiting: [], next: 1, out: std.bytes.Bytes.new() }
+}
+
+priv fn Gate.collect(mut g: Gate) {
+    for o in g.session.take_outbound() {
+        g.out.push_str("S")
+        g.out.push_bytes(o.bytes.view_of())
+        g.out.push_str("\n")
+    }
+}
+
+/// What is wrong with what a tool was told, if anything.
+priv fn wrong_with(d: Def, raw: str) -> str {
+    let v = match try std.json.Value.parse(raw) { .Ok(x) => move x, .Err(_) => return "The arguments aren't JSON." }
+    let known: u64 = 0
+    for a in d.args {
+        let .Some(x) = v.get_view(a.name) else {
+            if a.need { return "${a.name} is missing: ${a.about}" }
+            continue
+        }
+        known += 1
+        if x.is_null() && !a.need { continue }
+        let fits = match a.kind { "number" => x.is_number(), "yes" => x.is_bool(), "list" => x.is_array(), _ => x.is_str() }
+        if !fits { return "${a.name} has to be ${a.kind}: ${a.about}" }
+        if a.kind == "list" {
+            for i in 0..x.len() { if x.at_view(i) is .Some(y) { if !y.is_str() { return "${a.name} has to be a list of texts." } } }
+        }
+    }
+    if v.len() > known { return "${d.name} was told something it doesn't know. It takes: ${names_of(d)}." }
+    ""
+}
+priv fn names_of(d: Def) -> str {
+    let all: Vec<str> = []
+    for a in d.args { all.push(a.name.clone()) }
+    if all.is_empty() { "nothing" } else { std.text.join(all, ", ") }
+}
+
+/// One message from the agent.
+pub fn Gate.hear(mut g: Gate, message: [u8]) {
+    let event = g.session.feed(message)
+    if event is .Some(.CallTool(call)) {
+        let said = ""
+        let found = false
+        for d in g.defs {
+            if d.name != call.name { continue }
+            found = true
+            if d.level > g.level {
+                said = if g.level == 0 { "The person lets agents look, but not change anything. They can allow it in FileWall, under Agents." } else { "The person wants to be asked first, and this can't be asked. They can allow it in FileWall, under Agents." }
+            } else { said = wrong_with(d, call.arguments_raw) }
+        }
+        if !found { said = "There is no such tool." }
+        if !said.is_empty() { let _ = g.session.reply_tool(call.id, mcp.Tool.Result.error(move said)) }
+        else {
+            let n = g.next
+            g.next += 1
+            g.waiting.push(Waiting { n, id: call.id })
+            g.out.push_str("C$n\t${call.name}\t${call.arguments_raw}\n")
+        }
+    } else if event is .Some(.Cancelled { call: .Some(id), .. }) {
+        for i in 0..g.waiting.len() {
+            if g.waiting[i].id == id { g.out.push_str("X${g.waiting[i].n}\n"); break }
+        }
+    }
+    g.collect()
+}
+
+/// What the app says to a call. `good` is false when it couldn't be done.
+pub fn Gate.answer(mut g: Gate, n: u32, good: bool, text: str) -> bool {
+    let rest: Vec<Waiting> = []
+    let done = false
+    for w in g.waiting {
+        if w.n != n { rest.push(Waiting { n: w.n, id: w.id }); continue }
+        done = true
+        let r = if good { mcp.Tool.Result.text(text.clone()) } else { mcp.Tool.Result.error(text.clone()) }
+        let _ = g.session.reply_tool(w.id, move r)
+    }
+    g.waiting = move rest
+    g.collect()
+    done
+}
+
+/// The person changed what agents may do. The agent is told that its tools are different now.
+pub fn Gate.allow(mut g: Gate, level: u32) fails { mcp.Error } {
+    if level == g.level { return }
+    g.level = level
+    g.session.set_catalog(catalog_of(g.defs, level)?)
+    g.collect()
+}
+
+pub fn Gate.waits(g: Gate) -> [u8] from { g } { g.out.view_of() }
+pub fn Gate.taken(mut g: Gate) { g.out.clear() }
