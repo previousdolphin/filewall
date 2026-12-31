@@ -1,4 +1,6 @@
+import "../older.ts";
 import type { PDFDocumentProxy } from "pdfjs-dist";
+import workerUrl from "./pdf-worker.ts?worker&url";
 import { PAGE_H, PAGE_W } from "../../shared/lattice.ts";
 import type { Page } from "./flatten.ts";
 
@@ -9,8 +11,8 @@ function load(hash: string, bytes: () => Promise<Uint8Array>): Promise<PDFDocume
   let p = open.get(hash);
   if (!p) {
     p = (async () => {
-      const pdfjs = await import("pdfjs-dist");
-      pdfjs.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).href;
+      const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs"); // for older browsers too
+      pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
       return pdfjs.getDocument({ data: (await bytes()).slice(), enableXfa: false }).promise;
     })();
     open.set(hash, p);

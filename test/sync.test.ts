@@ -110,6 +110,20 @@ test("a rename in Finder stays the same document everywhere", async () => {
   await t.stop();
 });
 
+test("two files that are given one name on two computers get one name each, and it stays at that", async () => {
+  // Whichever computer syncs first, and whichever of the two documents has the lower id.
+  for (const turn of [0, 1]) for (const [mine, theirs] of [["One.txt", "Two.txt"], ["Two.txt", "One.txt"]] as const) {
+    const t = await pair({ "One.txt": "first", "Two.txt": "second" }), sides = [[t.a, t.sa], [t.b, t.sb]] as const, order = turn ? [...sides].reverse() : sides;
+    await fs.rename(path.join(t.dirA, mine), path.join(t.dirA, "Plan.txt")); await fs.rename(path.join(t.dirB, theirs), path.join(t.dirB, "Plan.txt"));
+    for (const [f] of sides) { await f.scan(); await f.scan(); }
+    for (let i = 0; i < 4; i++) for (const [f, s] of order) { await s.go(); await f.scan(); }
+    const texts = async (d: string) => Promise.all((await t.names(d)).map(async (n) => `${n}: ${await fs.readFile(path.join(d, n), "utf8")}`)), here = await texts(t.dirA);
+    assert.deepEqual(await t.names(t.dirA), ["Plan 2.txt", "Plan.txt"]); assert.deepEqual(await texts(t.dirB), here);
+    const seq = t.a.link!.cursor; for (const [f, s] of order) { await s.go(); await f.scan(); await s.go(); }
+    assert.equal(t.a.link!.cursor, seq, "nobody goes on renaming"); await t.stop();
+  }
+});
+
 test("a delete travels to the trash, but never beats an edit", async () => {
   const t = await pair({ "One.txt": "first", "Two.txt": "second", "Three.txt": "third" });
   await t.a.remove([byPath(t.a, "One.txt").id, byPath(t.a, "Two.txt").id]);

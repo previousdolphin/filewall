@@ -18,12 +18,14 @@ import { FarView } from "./map.ts";
 import { Sheets } from "./sheet.tsx";
 
 const grown = (r: Rect, by: number): Rect => ({ x: r.x - r.w * by, y: r.y - r.h * by, w: r.w * (1 + 2 * by), h: r.h * (1 + 2 * by) });
+const SAFARI = "GestureEvent" in window;
 interface Up { id: string; x: number; y: number; rows: number; wide: number }
 
 /** The windows to put up as pages, or null when they are so small on a large wall that a map says more. */
 function windowsNear(wall: Wall, near: Rect, k: number, wasFar: boolean): Up[] | null {
   const out: Up[] = [], take = (r: Rect) => { out.length = 0; wall.l.inside(r, (id, x, y, rows, wide) => { out.push({ id, x, y, rows, wide }); }); return out; };
-  if (wall.few) return take(grown(wall.l.bounds, 0.01));
+  // Safari paints every page again for each letter typed into Find, however small it is on the screen.
+  if (wall.few && !(SAFARI && k * PAGE_W < READABLE * (wasFar ? 1 : 0.9))) return take(grown(wall.l.bounds, 0.01));
   if (k * PAGE_W < READABLE * (wasFar ? 1 : 0.9)) return null;
   for (const by of [0.4, 0.15]) if (take(grown(near, by)).length <= FEW) return out;
   return take(near);
@@ -78,7 +80,8 @@ export function Board({ wall, bar }: { wall: Wall; bar: HTMLElement | null }) {
       <p className="unseen" aria-live="polite">{told}</p>
       <canvas ref={canvas} className="map" style={{ display: "none" }} />
       <div ref={world} className="world">
-        <Backdrops wall={wall} near={area} />
+        {/* The map paints them itself, and lies below everything in here. */}
+        {up && <Backdrops wall={wall} near={area} />}
         <Boxes wall={wall} near={area} size={sizeFor(k * PAGE_W * devicePixelRatio)} />
         {hands && <Grid hands={hands} near={near} />}
         {list.map((w) => {
@@ -86,7 +89,7 @@ export function Board({ wall, bar }: { wall: Wall; bar: HTMLElement | null }) {
           if (!doc) return null;
           const h = w.rows * ROW, seen = w.x < area.x + area.w && area.x < w.x + w.wide * PAGE_W && w.y < area.y + area.h && area.y < w.y + h, hits = find?.on.get(w.id), still = wall.stillFor(w.id);
           return (
-            <Win key={w.id} wall={wall} doc={doc} x={w.x} y={w.y} h={h} rows={w.rows} wide={w.wide} pages={wall.pagesOf(w.id)} first={wall.firstOf(w.id)} still={still} cut={wall.outlineOf(doc, w.wide * PAGE_W, h)} thing={k * PAGE_W > 620 && wall.opensNear(doc) ? "" : wall.thingOf(doc)} born={wall.burst?.grp === doc.grp ? `${Math.round(wall.burst.x - w.x - PAGE_W / 2)}px ${Math.round(wall.burst.y - w.y - h / 2)}px` : ""} look={still || wall.few && drawable(doc) ? "" : (wall.lookOf(w.id)?.look ?? "")}
+            <Win key={w.id} wall={wall} doc={doc} x={w.x} y={w.y} h={h} rows={w.rows} wide={w.wide} pages={wall.pagesOf(w.id)} first={wall.firstOf(w.id)} still={still} cut={wall.outlineOf(doc, w.wide * PAGE_W, h)} thing={k * PAGE_W > 620 && wall.opensNear(doc) ? "" : wall.thingOf(doc)} born={wall.burst?.grp === doc.grp ? `${Math.round(wall.burst.x - w.x - PAGE_W / 2)}px ${Math.round(wall.burst.y - w.y - h / 2)}px` : ""} look={still && still.kind !== "pdf" ? "" : (wall.lookOf(w.id)?.look ?? "")}
               from={seen ? Math.max(0, Math.floor((area.y - w.y) / CELL_H)) : 0} to={seen ? Math.min(Math.ceil(w.rows / ROWS_PER_PAGE), Math.ceil((area.y + area.h - w.y) / CELL_H)) : 0}
               left={w.wide > 1 ? Math.max(0, Math.floor((area.x - w.x) / PAGE_W)) : 0} right={w.wide > 1 ? Math.min(w.wide, Math.ceil((area.x + area.w - w.x) / PAGE_W)) : 1}
               fine={k * PAGE_W > 230} size={sizeFor(k * PAGE_W * devicePixelRatio)} close={wall.few || k >= 0.3} selected={wall.sel.has(w.id)} writing={wall.sheets.some((s) => s.id === w.id)} held={!!held?.includes(w.id)} renaming={wall.renaming === w.id} reading={wall.reading === w.id}
@@ -281,10 +284,10 @@ const Cell = memo(function Cell({ wall, doc, still, look, page, n, over, down, f
     <section className={`cell${over ? " over" : ""}`} style={{ top: down * CELL_H, left: over * PAGE_W }}>
       {(down > 0 || over > 0) && <span className="folio">{n + 1}</span>}
       <div className="paper">
-        {!page && look && (isPicture(look) ? <img className="photo" src={look} alt="" draggable={false} /> : <div className="sketch" dangerouslySetInnerHTML={{ __html: sketchSvg(look) }} />)}
+        {!page && look && <Rough look={look} />}
         {page && still?.kind === "docx" && <div ref={leaf} className="docx-editor leaf" style={{ width: page.w, height: page.h, transform: `translateX(${(PAGE_W - page.w * s) / 2}px) scale(${s})` }} dangerouslySetInnerHTML={html} />}
         {page?.html && still?.kind !== "docx" && still?.kind !== "pdf" && <div ref={leaf} className="leaf" style={{ width: PAGE_W, height: PAGE_H }} dangerouslySetInnerHTML={html} />}
-        {page && still?.kind === "pdf" && <Picture wall={wall} doc={doc} from={still.key} page={page} n={n} fine={fine}>{(fine || q) && <div ref={leaf} className="words" dangerouslySetInnerHTML={html} />}</Picture>}
+        {page && still?.kind === "pdf" && <Picture wall={wall} doc={doc} from={still.key} page={page} n={n} fine={fine} look={look}>{(fine || q) && <div ref={leaf} className="words" dangerouslySetInnerHTML={html} />}</Picture>}
         {page?.image && <Photo blob={page.image} />}
         {page?.frame && <iframe title="" tabIndex={-1} sandbox="" scrolling="no" srcDoc={page.frame.doc} style={{ height: page.frame.top + PAGE_H, top: -page.frame.top }} />}
         {still?.error && <p className="sorry">This file couldn't be drawn. {still.error}</p>}
@@ -327,15 +330,18 @@ function useUrl(blob: Blob | null | undefined): string {
 }
 function Photo({ blob }: { blob: Blob }) { const url = useUrl(blob); return url ? <img className="photo" src={url} alt="" draggable={false} /> : null; }
 
+/** What a page looks like from afar, until the page itself is there. */
+function Rough({ look }: { look: string }) { return isPicture(look) ? <img className="photo" src={look} alt="" draggable={false} /> : <div className="sketch" dangerouslySetInnerHTML={{ __html: sketchSvg(look) }} />; }
+
 /** From far away a small picture will do. Hundreds of large ones would take gigabytes to hold. */
-function Picture({ wall, doc, from, page, n, fine, children }: { wall: Wall; doc: Doc; from: string; page: Page; n: number; fine: boolean; children: React.ReactNode }) {
+function Picture({ wall, doc, from, page, n, fine, look, children }: { wall: Wall; doc: Doc; from: string; page: Page; n: number; fine: boolean; look: string; children: React.ReactNode }) {
   const [blob, setBlob] = useState<Blob | null>(null), url = useUrl(blob);
   useEffect(() => {
     let on = true;
     pictureOf(from, n, !fine, () => wall.store.read(doc.id).then((r) => r.bytes), () => on).then((b) => { if (on && b) setBlob(b); }, () => {});
     return () => { on = false; };
   }, [wall, doc.id, from, n, fine]);
-  return <div className="pdf" style={{ width: page.w, height: page.h, left: (PAGE_W - page.w) / 2 }}>{url && <img src={url} alt="" draggable={false} />}{children}</div>;
+  return <div className="pdf" style={{ width: page.w, height: page.h, left: (PAGE_W - page.w) / 2 }}>{url ? <img src={url} alt="" draggable={false} /> : look && <Rough look={look} />}{children}</div>;
 }
 
 export function Rename({ was, done }: { was: string; done: (v: string | null) => void }) {

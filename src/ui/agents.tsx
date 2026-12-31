@@ -9,13 +9,14 @@ import { ago } from "./when.ts";
 const LEVELS = [["Only look", "They can read and search what is on the wall, take you to a document, and show you a new look that you can keep or not."], ["Ask me first", "They can suggest changes. You say yes or no, and changes to files wait until you do."], ["Change files", "They can write, move and rename without asking."]] as const;
 
 export function AgentsPanel({ wall }: { wall: Wall }) {
-  const desk = (wall.store as DesktopStore).bridge, [a, setA] = useState<(AgentsNow & { ways: Way[] }) | null>(null), [way, setWay] = useState("claude"), [busy, setBusy] = useState(false);
+  const desk = (wall.store as DesktopStore).bridge, [a, setA] = useState<(AgentsNow & { ways: Way[] }) | null | undefined>(), [way, setWay] = useState("claude"), [busy, setBusy] = useState(false);
   useEffect(() => {
     let on = true;
     const get = () => void desk.call("agents").then((v) => { if (on) setA(v as typeof a); }, (e) => wall.say(e instanceof Error ? e.message : String(e), "warn")), off = desk.on((e) => { if (e.type === "agents" || e.type === "wall") get(); });
     get();
     return () => { on = false; off(); };
   }, [desk, wall]);
+  if (a === null) return <p>Agents connect to the app on your own computer. In these samples there is nothing to connect to.</p>;
   if (!a) return null;
   const say = (p: Promise<unknown>) => { setBusy(true); void p.then((t) => { if (typeof t === "string") wall.say(t); }, (e) => wall.say(e instanceof Error ? e.message : String(e), "warn")).finally(() => setBusy(false)); };
   const set = (to: object) => say(desk.call("setAgents", to)), some = a.folders.length > 0, w = a.ways.find((q) => q.id === way) ?? a.ways[0]!;

@@ -8,7 +8,7 @@ import type { Changes, Doc, Group, Lent, Meta, Version } from "../shared/types.t
 import { randomId, sha256 } from "../shared/disk.ts";
 import { shaped } from "../shared/lattice.ts";
 import { named } from "../shared/merge.ts";
-import { message, type Place, type Row, soundGroup, soundRow, there } from "../shared/place.ts";
+import { inTurn, message, type Place, type Row, soundGroup, soundRow, there } from "../shared/place.ts";
 
 export interface SyncStatus { state: "off" | "ok" | "busy" | "offline" | "refused"; pending: number; at: number; error?: string }
 
@@ -201,7 +201,9 @@ export class Sync {
       if (c.epoch) link.epoch = c.epoch;
       for (const g of c.groups) this.takeGroup(g, touched);
       // Fetch several files at once, but let them land one at a time.
-      const queue = [...new Map([...held, ...c.docs].map((r) => [r.id, r])).values()];
+      const all = [...new Map([...held, ...c.docs].map((r) => [r.id, r])).values()], moves = (r: Doc) => { const d = f.docs.get(r.id); return !r.gone && !!d && nameHere(r.path) !== d.path; }, byId = new Map(all.map((r) => [r.id, r])), queue = all.filter((r) => !moves(r));
+      // New names go one after the other, so that each finds the one it wants free.
+      for (const m of inTurn(all.filter(moves).map((r) => ({ id: r.id, path: nameHere(r.path) })), (id) => f.docs.get(id)?.path)) await this.land(byId.get(m.id)!);
       let next = 0;
       await Promise.all(Array.from({ length: 4 }, async () => { while (next < queue.length) await this.land(queue[next++]!); }));
       if (touched.size) await f.run(async () => f.publish([], touched));
@@ -241,7 +243,7 @@ export class Sync {
       await f.run(async () => {
         if (f.docs.has(row.id)) return;
         f.tombs = f.tombs.filter((t) => t.id !== row.id);
-        const as = nameHere(row.path), d = await f.addFromCloudNow(row, bytes, as);
+        const as = nameHere(row.path); await f.makeWay(as, row.id); const d = await f.addFromCloudNow(row, bytes, as);
         f.set(d, { cloud: { ...agreed, stamp: d.stamp, ...(as !== row.path && d.path === as ? { name: [row.path, as] } : {}) } });
         f.publish([d.id]);
       });
@@ -284,7 +286,7 @@ export class Sync {
       if (sameName(row.path, d)) name = row.path === d.path ? undefined : [row.path, d.path];
       else if (named(d.cloud && (was ?? mine), mine, row.path, !later) === row.path) {
         const as = nameHere(row.path);
-        try { await f.moveFile(d, as, true); changed = true; } catch (e) { wrong = e; }
+        try { await f.makeWay(as, row.id); await f.moveFile(d, as, true); changed = true; } catch (e) { wrong = e; }
         if (d.path === as) name = as === row.path ? undefined : [row.path, as];
       }
       if (later) { f.set(d, { grp: row.grp, col: row.col, ord: row.ord, rows: row.rows, fit: row.fit, min: row.min, ...shaped(row) }); changed = true; }

@@ -99,11 +99,13 @@ function Code({ wall }: { wall: Wall }) {
 
 // ── Keep it? ────────────────────────────────────────────────────────────────
 
+/** Whether the browser can put it above everything, dialogs too. Safari 16 can't, and shows it in its place. */
+const LAYER = "popover" in HTMLElement.prototype;
 /** Stands outside the wall, in a room of its own, so that no look can hide it or change it. */
 export function Trying(): void {
   const host = document.createElement("div"), room = host.attachShadow({ mode: "closed" }), sheet = document.createElement("style"), box = document.createElement("div");
-  host.dataset.ui = ""; host.popover = "manual";
-  sheet.textContent = `:host { all: initial !important; position: fixed !important; inset: auto auto max(72px, calc(env(safe-area-inset-bottom) + 72px)) var(--mid, 50%) !important; translate: -50% 0 !important; z-index: 2147483647 !important; font: 14px/1.4 system-ui, sans-serif !important; } :host(:not(:popover-open)) { display: none !important; }
+  host.dataset.ui = ""; host.hidden = true; if (LAYER) host.popover = "manual";
+  sheet.textContent = `:host { all: initial !important; position: fixed !important; inset: auto auto max(72px, calc(env(safe-area-inset-bottom) + 72px)) var(--mid, 50%) !important; translate: -50% 0 !important; z-index: 2147483647 !important; font: 14px/1.4 system-ui, sans-serif !important; } :host([hidden]) { display: none !important; }
   div { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 10px; box-sizing: border-box; max-width: calc(100vw - 24px); width: max-content; padding: 10px 12px 10px 16px; color: #fff; background: #111; border: 1px solid #fff; box-shadow: 0 8px 30px rgb(0 0 0 / .4); }
   p { margin: 0; flex: 1 1 auto; max-width: 44ch; overflow-wrap: anywhere; } pre { order: 1; flex: 1 0 100%; box-sizing: border-box; margin: 2px 0 0; padding: 8px 10px; max-width: min(640px, calc(100vw - 52px)); max-height: min(38vh, 320px); overflow: auto; font: 12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; background: #000; border: 1px solid #666; } pre:focus-visible { outline: 2px solid #ffdc3d; } .in { color: #9be59b; } .out { color: #ffb3a8; } button { font: inherit; font-weight: 600; height: 36px; padding: 0 16px; border: 1px solid #fff; border-radius: 0; color: #fff; background: #111; cursor: pointer; } button.main { color: #111; background: #fff; } button:hover { text-decoration: underline; } button:focus-visible { outline: 2px solid #ffdc3d; outline-offset: 2px; } @media (pointer: coarse) { button { height: 44px; } }`;
   room.append(sheet, box); document.body.append(host);
@@ -125,7 +127,7 @@ const asked = { list: [] as May[], fns: new Set<() => void>(), tell() { for (con
 function Ask({ host }: { host: HTMLElement }) {
   useLooks();
   const may = useSyncExternalStore(asked.hear, () => asked.list)[0], t = looks.trial, up = !!(t || may);
-  useEffect(() => { if (!up) { if (host.matches(":popover-open")) host.hidePopover(); return; } if (!host.isConnected) document.body.append(host); const side = document.querySelector(".panel")?.getBoundingClientRect(), free = side && side.left > 420 ? side.left : innerWidth; host.style.setProperty("--mid", `${free / 2}px`); if (!host.matches(":popover-open")) host.showPopover(); }, [up, host]);
+  useEffect(() => { if (!up) { if (LAYER && !host.hidden) host.hidePopover(); host.hidden = true; return; } if (!host.isConnected) document.body.append(host); const side = document.querySelector(".panel")?.getBoundingClientRect(), free = side && side.left > 420 ? side.left : innerWidth; host.style.setProperty("--mid", `${free / 2}px`); host.hidden = false; if (LAYER && !host.matches(":popover-open")) host.showPopover(); }, [up, host]);
   if (may) return <><p role="alert"><b>{may.by}</b> wants to {may.title}.</p>{may.lines.length > 0 && <pre tabIndex={0}>{may.lines.map((l, i) => <span key={i} className={l.startsWith("+ ") ? "in" : l.startsWith("- ") ? "out" : ""}>{l}{"\n"}</span>)}</pre>}<button type="button" className="main" onClick={() => may.answer(true)}>Allow</button><button type="button" onClick={() => may.answer(false)}>Don’t allow</button>{may.id && <button type="button" onClick={() => may.answer(null)}>Later</button>}</>;
   if (!t) return null;
   return <><p role="status">{t.by ? `${t.by} made this look for you: ${t.theme.name}.` : `Trying ${t.theme.name}.`}</p><button type="button" className="main" onClick={() => looks.keep()}>Keep it</button><button type="button" onClick={() => looks.undo()}>Undo</button></>;

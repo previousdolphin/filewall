@@ -1237,7 +1237,11 @@ export class Wall {
   // ── Messages ──────────────────────────────────────────────────────────────
 
   say(text: string, tone: "calm" | "warn" = "calm", act?: Notice["act"]): void {
-    if (this.notices.some((n) => n.text === text)) return;
+    if (this.notices.some((n) => n.text === text)) {
+      // Two files can have one name. The button always belongs to what was done last, and each deletion keeps its own way back.
+      if (!act) return;
+      if (act.label !== "Put back") this.notices = this.notices.filter((n) => n.text !== text);
+    }
     const n: Notice = { id: ++this.seq, text, tone, act };
     this.notices = [...this.notices.slice(-3), n];
     this.bump();

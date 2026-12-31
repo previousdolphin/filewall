@@ -36,7 +36,7 @@ On Windows this is the way to install it. All packages are on the [release page]
 | --- | --- | --- |
 | Mac, Apple silicon | `FileWall-0.3.0-mac-apple-silicon.zip` | 134 MB |
 | Mac, Intel | `FileWall-0.3.0-mac-intel.zip` | 140 MB |
-| Windows 10 or newer, 64-bit | `FileWall-0.3.0-windows.zip` | 172 MB |
+| Windows 10 or newer, 64-bit | `FileWall-0.3.0-windows.zip` | 173 MB |
 | Linux, x86-64 | `FileWall-0.3.0-linux.tar.gz` | 138 MB |
 
 To see which Mac you have, open the Apple menu and choose **About This Mac**. It names either an Apple chip or an Intel processor.

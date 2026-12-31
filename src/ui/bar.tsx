@@ -1,21 +1,45 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isCloudFolder, titleOf } from "../../shared/paths.ts";
 import type { DesktopStore } from "../stores/desktop.ts";
 import { nameOf, ownWalls } from "../stores/own.ts";
 import { WebStore } from "../stores/web.ts";
 import { type By, type Sort, sortOf, SORTS, type View } from "../view.ts";
 import type { Wall } from "../wall.ts";
+import { looks } from "./look.ts";
 import { type Item, mac, Menu, opens } from "./bits.tsx";
 import { Find } from "./find.tsx";
 import { Safe } from "./safe.tsx";
 import type { Recent } from "./storage.tsx";
 import { Icon } from "./icons.tsx";
 
+/**
+ * When the bar gets too tight, words give way one after the other: those of the sync button, those of the view button,
+ * then the steps of the zoom. How much room they need depends on the look and its letters, so it is measured.
+ */
+function useTight(bar: React.RefObject<HTMLElement | null>): void {
+  useLayoutEffect(() => {
+    const el = bar.current; if (!el) return;
+    const right = (e: Element) => e.getBoundingClientRect().right;
+    const fits = () => {
+      const end = [...el.children].filter((c) => c.matches("button, .zoom, .saved")).at(-1), find = el.querySelector(".find");
+      return (!end || right(end) <= right(el) + 0.5) && (!find || [...find.querySelectorAll(":scope > :is(button, input, output)")].every((c) => right(c) <= right(find) + 1));
+    };
+    const fit = () => { for (let n = 0; n < 4; n++) { el.dataset.tight = String(n); if (fits()) break; } };
+    // The number in the zoom changes all the time and has a fixed place, and the results hang below the bar.
+    const seen = new MutationObserver((all) => { if (all.some(({ target: t }) => t === el || (t instanceof Element ? t : t.parentElement)?.closest(".find, .zoom, .bar > *")?.matches(":not(.zoom, .find, .slot)") || (t as Element).matches?.(".find"))) fit(); });
+    fit();
+    seen.observe(el, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["class"] });
+    const off = looks.subscribe(fit); addEventListener("resize", fit); document.fonts?.addEventListener("loadingdone", fit);
+    return () => { seen.disconnect(); off(); removeEventListener("resize", fit); document.fonts?.removeEventListener("loadingdone", fit); };
+  }, [bar]);
+}
+
 export function Bar({ wall, slot, add }: { wall: Wall; slot: (el: HTMLElement | null) => void; add: () => void }) {
   const open = wall.open, doc = open && wall.docs.get(open.id), read = !doc && wall.reading ? wall.docs.get(wall.reading) : undefined, page = wall.pageRead + 1, pages = read && !read.min ? wall.pagesOf(read.id) : 1, [menu, setMenu] = useState<{ x: number; y: number; items: Item[] } | null>(null);
+  const bar = useRef<HTMLElement>(null); useTight(bar);
   const drop = (e: React.MouseEvent, items: Item[]) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 4, items }); };
   return (
-    <header className={`bar${doc ? " writing" : read ? " reading" : ""}`} data-ui>
+    <header ref={bar} className={`bar${doc ? " writing" : read ? " reading" : ""}`} data-ui>
       {doc || read ? (
         <>
           <button type="button" className="back" onClick={() => wall.back()} title={wall.fromList ? "Back to the list (Esc)" : "Back to the wall (Esc)"}><Icon name="left" /><span>{wall.fromList ? "List" : "Wall"}</span></button>

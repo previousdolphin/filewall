@@ -4,14 +4,21 @@ Hang your documents the way you think about them. You can sort or list them at a
 
 ## Know what changes your files
 
-Arranging changes the wall and leaves your folders alone. A letter that you drag into another group stays in its old folder. A few other actions do reach the files:
+Arranging changes the wall and leaves your folders alone. A letter that you drag into another group stays in its old folder. A few other actions do reach the files.
 
-| Changes only the wall | Changes your files |
-| --- | --- |
-| Dragging documents and groups | **Rename** on a document renames its file |
-| Making, naming and closing groups | **Move to the trash**, or `Delete` |
-| Unfolding, minimizing, tidying up | **New document**, or `N` |
-| Sorting, listing, showing some kinds | **Add files**, or dropping files on the wall, copies them into the storage |
+These change only the wall:
+
+- Dragging documents and groups
+- Making, naming and closing groups
+- Unfolding, minimizing, tidying up
+- Sorting, listing, showing some kinds
+
+These change your files:
+
+- **Rename** on a document renames its file
+- **Move to the trash**, or `Delete`
+- **New document**, or `N`
+- **Add files**, or dropping files on the wall, copies them into the storage
 
 ## Move a document
 

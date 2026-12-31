@@ -79,10 +79,9 @@ async function take({ w, wall, size }: Job): Promise<ImageBitmap | null> {
     return o.transferToImageBitmap();
   }
   const { kind, finish } = w.back ? { ...partsOf(w.thing), kind: spineKind(w.thing) } : partsOf(w.thing), s = slotsFor(w.title, w.seed, ""), art = { title: s.title, year: s.year, note: w.note ?? "", seed: w.seed, open: w.open, thick: thickOf(kind, w.pages ?? 1), cover: await coverFor(w, wall, large && !w.back).catch(() => null) };
-  const { photograph, photographBack, plainly } = await import("./solid.ts");
-  if (w.back) return photographBack(kind as Solid, art, (finish || undefined) as Finish | undefined, scale, spineWide(kind, w.pages ?? 1), BACK).transferToImageBitmap();
-  if (!dark) try { return photograph(kind as Solid, art, (finish || undefined) as Finish | undefined, scale).transferToImageBitmap(); } catch (e) { dark = true; console.warn("no 3D here, so things are drawn flat", e); }
-  return plainly(art, scale).transferToImageBitmap();
+  const { photograph, photographBack, plainly, plainlyBack } = await import("./solid.ts"), flat = (e: unknown): void => { dark = true; console.warn("no 3D here, so things are drawn flat", e); };
+  if (!dark) try { return (w.back ? photographBack(kind as Solid, art, (finish || undefined) as Finish | undefined, scale, spineWide(kind, w.pages ?? 1), BACK) : photograph(kind as Solid, art, (finish || undefined) as Finish | undefined, scale)).transferToImageBitmap(); } catch (e) { flat(e); }
+  return (w.back ? plainlyBack(art, scale, spineWide(kind, w.pages ?? 1), BACK, kind === "book") : plainly(art, scale)).transferToImageBitmap();
 }
 
 // ── Drawings of one's own ───────────────────────────────────────────────────

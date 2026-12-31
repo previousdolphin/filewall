@@ -132,7 +132,7 @@ export class Hands {
   };
 
   private look(e: PointerEvent): void {
-    const w = this.wall, at = w.camera.toWorld(e.clientX, e.clientY), hit = !w.few && !(e.target as Element).closest("[data-ui], [data-win]") && !w.camera.moving ? w.at(at.x, at.y) : null;
+    const w = this.wall, at = w.camera.toWorld(e.clientX, e.clientY), hit = !(e.target as Element).closest("[data-ui], [data-win]") && !w.camera.moving ? w.at(at.x, at.y) : null;
     if (!hit && !this.over) return;
     this.over = hit && { id: hit.id, x: e.clientX, y: e.clientY };
     for (const f of this.fns) f();

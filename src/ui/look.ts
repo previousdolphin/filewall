@@ -115,7 +115,7 @@ function blocked(): string {
   const bar = document.querySelector<HTMLElement>(".bar");
   if (!bar) return "";
   const r = bar.getBoundingClientRect(), there = (el: Element | null) => !!el && (bar.contains(el) || el.closest(".menu, .panel, .results") !== null);
-  if (!bar.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || r.width < innerWidth * 0.3 || r.height < 24) return "its CSS hides the bar";
+  if (bar.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false || r.width < innerWidth * 0.3 || r.height < 24) return "its CSS hides the bar";
   if (r.bottom < 12 || r.top > innerHeight - 12) return "its CSS moves the bar off the screen";
   const hits = [0.1, 0.5, 0.9].filter((q) => there(document.elementFromPoint(r.left + r.width * q, r.top + r.height / 2))).length;
   return hits < 2 ? "its CSS covers the bar, or makes its buttons impossible to press" : "";

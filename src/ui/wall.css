@@ -169,7 +169,7 @@ h1, h2, p { margin: 0; }
 .slot { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; }
 .bar .add { background: var(--act); color: var(--on-act); font-weight: 600; margin-right: calc(6 * var(--t)); }
 .bar .add:hover { background: color-mix(in srgb, var(--act) 86%, var(--ink)); }
-.find { display: flex; align-items: center; height: calc(32 * var(--t)); padding-left: calc(9 * var(--t)); margin-left: calc(6 * var(--t)); border: var(--rule) solid var(--hair); background: color-mix(in srgb, var(--board) 22%, var(--bar)); color: var(--ink); flex: 0 1 calc(270 * var(--t)); min-width: 0; }
+.find { display: flex; align-items: center; height: calc(32 * var(--t)); padding-left: calc(9 * var(--t)); margin-left: calc(6 * var(--t)); border: var(--rule) solid var(--hair); background: color-mix(in srgb, var(--board) 22%, var(--bar)); color: var(--ink); flex: 0 1 calc(270 * var(--t)); min-width: calc(160 * var(--t)); }
 .find:focus-within { border-color: var(--act); outline: 1px solid var(--act); }
 .find.on { flex-basis: calc(430 * var(--t)); }
 .find input { flex: 1; min-width: calc(60 * var(--t)); height: 100%; border: 0; outline: 0; background: none; padding: 0 calc(8 * var(--t)); color: var(--ink); -webkit-user-select: text; user-select: text; }
@@ -246,7 +246,7 @@ h1, h2, p { margin: 0; }
 .notices { position: absolute; left: max(calc(12 * var(--t)), env(safe-area-inset-left)); bottom: max(calc(12 * var(--t)), env(safe-area-inset-bottom)); z-index: 30; display: grid; gap: calc(6 * var(--t)); max-width: min(calc(430 * var(--t)), calc(100vw - calc(24 * var(--t)))); }
 .notices > div { display: flex; align-items: center; gap: calc(8 * var(--t)); padding: calc(9 * var(--t)) calc(6 * var(--t)) calc(9 * var(--t)) calc(14 * var(--t)); background: var(--ink); color: var(--board); }
 .notices .warn { background: #8c1f1a; color: #fff; }
-.notices p { flex: 1; } .notices button { padding: calc(6 * var(--t)); } .notices .plain { font-weight: 650; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
+.notices p { flex: 1; min-width: 0; overflow-wrap: anywhere; } .notices button { padding: calc(6 * var(--t)); } .notices .plain { font-weight: 650; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
 .minimap { position: absolute; right: max(calc(12 * var(--t)), env(safe-area-inset-right)); bottom: max(calc(12 * var(--t)), env(safe-area-inset-bottom)); z-index: 15; background: var(--board); border: var(--rule) solid var(--hair); opacity: 0; pointer-events: none; transition: opacity .2s; touch-action: none; }
 .minimap.on { opacity: 1; pointer-events: auto; }
 .panel { position: absolute; right: 0; top: var(--bar-h); bottom: 0; z-index: 25; width: min(calc(332 * var(--t)), 100vw); padding: 0 max(calc(20 * var(--t)), env(safe-area-inset-right)) max(calc(20 * var(--t)), env(safe-area-inset-bottom)) calc(20 * var(--t)); overflow-y: auto; background: var(--bar); border-left: var(--rule) solid var(--hair); -webkit-user-select: text; user-select: text; }
@@ -306,6 +306,7 @@ select { display: block; width: 100%; height: calc(38 * var(--t)); margin-top: c
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .board:focus-visible { outline: 2px solid var(--act); outline-offset: -2px; }
 .panel h2:focus { outline: 0; }
+.bar:not([data-tight="0"]) .sync span, .bar:is([data-tight="2"], [data-tight="3"]) .view span, .bar[data-tight="3"] .zoom button:not([title^="See"]) { display: none; }
 .bar .name { flex: 0 0 auto; } .bar .name span { max-width: 26ch; } @media (max-width: 480px) { .darwin .bar .name { max-width: 25vw; } } .panel:has(.looks) { padding-bottom: 150px; }
 /* With the bar at the bottom, a thumb reaches everything. */
 [data-bar=bottom] { .bar { inset: auto 0 0; border-bottom: 0; border-top: var(--rule) solid var(--hair); height: calc(var(--bar-h) + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom); } .board { bottom: calc(var(--bar-h) + env(safe-area-inset-bottom)); } .results { top: auto; bottom: calc(100% + 5px); } .panel { top: 0; bottom: calc(var(--bar-h) + env(safe-area-inset-bottom)); } :is(.minimap, .notices) { bottom: calc(var(--bar-h) + env(safe-area-inset-bottom) + 12px); } .empty, .room.over::after { inset: 0 0 var(--bar-h); } }

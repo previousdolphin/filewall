@@ -841,6 +841,8 @@ export class Place {
     if (d.path !== as) this.set(d, { lt: this.now(row.lt) });
     return d;
   }
+  /** Two documents want one name. Every computer has to come to the same answer, or they would go on renaming for each other. So the lower id gets it. */
+  async makeWay(path: string, id: string): Promise<void> { const q = this.at(path, true); if (!q || q.id === id || id > q.id || q.lost) return; await this.moveFile(q, await this.freeName(q.path), true); this.set(q, { lt: this.after(q) }); }
   /** `exact` is for names that are in use on another computer already. They are taken as they are. */
   async moveFile(d: Row, to: string, exact = false): Promise<void> {
     const named = extOf(to) === extOf(d.path) ? to : `${to}.${extOf(d.path)}`, want = exact && isPath(named) ? named : cleanPath(named, this.sameDir);

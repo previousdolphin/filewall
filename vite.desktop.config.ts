@@ -7,6 +7,6 @@ export default defineConfig({
   plugins: [react(), { name: "no-web-links", transformIndexHtml: { order: "pre", handler: (html) => html.replace(/\s*<link [^>]*>/g, "") } }],
   base: "./",
   publicDir: false,
-  build: { outDir: "dist-desktop/wall", emptyOutDir: true, target: "chrome140", chunkSizeWarningLimit: 4000 },
+  worker: { format: "es" }, build: { outDir: "dist-desktop/wall", emptyOutDir: true, target: "chrome140", chunkSizeWarningLimit: 4000 },
   server: { port: 5179, strictPort: true, host: "127.0.0.1" },
 });

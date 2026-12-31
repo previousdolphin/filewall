@@ -273,3 +273,10 @@ export function plainly(a: Art, scale: number): OffscreenCanvas {
   g.drawImage(front(a, w, h), x, y);
   return c;
 }
+/** The same for the back of one, as wide as `photographBack` makes it. */
+export function plainlyBack(a: Art, scale: number, wide: number, room: number, serif: boolean): OffscreenCanvas {
+  const [c, g] = pad((wide + room * 2) * scale, H * scale), w = Math.max(1, wide * scale), h = 930 * scale, x = room * scale, y = 90 * scale;
+  g.shadowColor = "rgba(0,0,0,.4)"; g.shadowBlur = 12 * scale; g.shadowOffsetY = 6 * scale; g.fillStyle = "#15161a"; g.fillRect(x, y, w, h); g.shadowColor = "transparent";
+  g.drawImage(spine(a, w, h, serif), x, y);
+  return c;
+}
