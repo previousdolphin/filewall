@@ -1,0 +1,13 @@
+node_modules
+.git
+dist*
+app/release
+site
+test
+filewall-data
+.dev.vars*
+.wall-key
+.lock-key
+.cloudflare
+.wrangler
+*.log

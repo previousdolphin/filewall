@@ -1,11 +1,17 @@
-// The index of a storage: every document in it with its id, its name and where it hangs. Each device writes its own
-// and reads the others', so no two ever write the same file, and the newest word about each document counts. It is
-// what makes a wall the same on the next computer that opens the folder.
+// The index of a storage: every document in it with its id and where it hangs. Each device writes its own, so no two
+// ever write the same file. It says whose it is. The devices of one person follow each other, and the newest word about
+// each document counts; what other people have moved around stays theirs. It is what makes a wall the same on the next
+// computer somebody opens the folder with.
 //
-// On a large wall it is cut into pieces by id. Moving one window then rewrites one of them, not 30 MB.
-export type DocLine = [id: string, path: string, grp: string, col: string, ord: string, rows: number, fit: number, min: number, lt: number, shape?: string | null];
-export type GroupLine = [id: string, name: string, x: number, y: number, lt: number, gone: number, set?: string | null, box?: string | null];
-export interface Layout { device?: string; docs: DocLine[]; groups: GroupLine[] }
+// The index is at the top of the storage, where everybody can read it who has any part of it. So it names no file: a
+// line has the document's id, and a key made from its path if that is something else. Whoever can see the file can work
+// out the key. Nobody else learns what it is called.
+//
+// On a large wall it is cut into pieces by id. Moving one window then rewrites one of them, not 20 MB.
+export type DocLine = [id: string, key: string, grp: string, col: string, ord: string, rows: number, fit: number, min: number, lt: number, shape?: string | null];
+/** What a group is called: its name, 0 if it is called like the folder, or 1 if the name is kept where its documents are. */
+export type GroupLine = [id: string, name: string | 0 | 1, x: number, y: number, lt: number, gone: number, set?: string | null, box?: string | null];
+export interface Layout { format?: number; /** Which storage it is about, in case the storage's own name tag gets lost. */ place?: string; device?: string; /** The name of the person. */ by?: string; docs: DocLine[]; groups: GroupLine[] }
 
 /** How many letters of the pieces' names tell them apart: one piece, 16 or 256. */
 export const depthFor = (docs: number): number => (docs <= 4000 ? 0 : docs <= 64_000 ? 1 : 2);
@@ -19,8 +25,11 @@ export function pieceOf(id: string, depth: number): number {
 export const lettersOf = (piece: number, depth: number): string => (depth ? piece.toString(16).padStart(depth, "0") : "");
 /** Groups go in a file of their own as soon as there are several. */
 export const GROUPS = "groups";
-export const nameOfPiece = (device: string, piece: string): string => `${device}${piece ? `~${piece}` : ""}.json`;
-export const deviceOf = (name: string): string => name.replace(/\.json$/, "").split("~")[0]!;
+export const nameOfPiece = (sign: string, piece: string): string => `${sign}${piece ? `~${piece}` : ""}.json`;
+/** Whose part of the index it is: the person, if they said who they are, and the device. */
+export const signOf = (name: string): string => name.replace(/\.json$/, "").split("~")[0]!;
+export const deviceOf = (name: string): string => signOf(name).split(".").at(-1)!;
+export const whoOf = (name: string): string => { const s = signOf(name), i = s.indexOf("."); return i < 0 ? "" : s.slice(0, i); };
 /** Groups first, because a document can only hang in one that is known. */
 export const inOrder = (a: string, b: string): number => Number(b.endsWith(`~${GROUPS}.json`)) - Number(a.endsWith(`~${GROUPS}.json`)) || (a < b ? -1 : a > b ? 1 : 0);
 

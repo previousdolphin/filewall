@@ -1,6 +1,6 @@
 // A folder on this computer, opened in the browser. Chrome and Edge let a page read and write a folder that
 // someone has picked for it; the page never learns where on the disk it is.
-import { Changed, type Disk, DRAWER, type Entry, folderIs, type Note } from "../../shared/disk.ts";
+import { Changed, type Disk, DRAWER, drawerOf, type Entry, folderIs, inDrawer, NEWS, type Note } from "../../shared/disk.ts";
 import { together } from "../../shared/net.ts";
 import { baseOf, dirOf, isNoise, join } from "../../shared/paths.ts";
 
@@ -19,30 +19,33 @@ export class PickedDisk implements Disk {
   private async file(path: string, make = false): Promise<FileSystemFileHandle> { return (await this.dir(dirOf(path), make)).getFileHandle(baseOf(path), { create: make }); }
   private entry(path: string, f: File): Entry { return { path, size: f.size, mtime: f.lastModified, stamp: `${f.size.toString(36)}-${f.lastModified.toString(36)}` }; }
 
-  async walk(found: (files: Entry[]) => void, stop: () => boolean): Promise<{ blind: string[] }> {
-    const blind: string[] = [], queue = [""];
+  async walk(found: (files: Entry[]) => void, stop: () => boolean): Promise<{ blind: string[]; drawers: string[] }> {
+    const blind: string[] = [], drawers: string[] = [], queue = [""];
     await together(queue, 12, async (dir) => {
-      try { const r = await this.look(dir); if (!r) { if (!dir) throw new Error("the folder isn't there any more"); return; } for (const d of r.dirs) queue.push(join(dir, d)); if (r.files.length) found(r.files); }
+      try { const r = await this.list(dir); if (!r) { if (!dir) throw new Error("the folder isn't there any more"); return; } if (r.drawer) drawers.push(dir); for (const d of r.dirs) queue.push(join(dir, d)); if (r.shut.length > 20) blind.push(dir); else for (const n of r.shut) blind.push(join(dir, n)); if (r.files.length) found(r.files); }
       catch (e) { if (!dir) throw e; blind.push(dir); }
     }, stop);
-    return { blind };
+    return { blind, drawers };
   }
-  async look(dir: string): Promise<{ files: Entry[]; dirs: string[] } | null> {
-    const files: Entry[] = [], dirs: string[] = [], wait: Promise<void>[] = [];
+  async look(dir: string): Promise<{ files: Entry[]; dirs: string[]; drawer: boolean } | null> { const r = await this.list(dir); return r && { files: r.files, dirs: [...r.dirs, ...r.shut], drawer: r.drawer }; }
+  /** Files that are there and can't be looked at right now come back in `shut`. */
+  private async list(dir: string): Promise<{ files: Entry[]; dirs: string[]; shut: string[]; drawer: boolean } | null> {
+    const files: Entry[] = [], dirs: string[] = [], shut: string[] = [], wait: Promise<void>[] = [];
+    let drawer = false;
     try {
       const d = await this.dir(dir);
       for await (const h of d.values()) {
         const name = h.name.normalize("NFC");
-        if (h.kind === "directory") { const is = folderIs(name); if (is === "open") dirs.push(name); else if (is === "one") files.push({ path: join(dir, name), size: 0, mtime: 0, stamp: "folder", folder: true }); }
-        else if (!isNoise(name)) wait.push((h as FileSystemFileHandle).getFile().then((f) => { files.push(this.entry(join(dir, name), f)); }, () => {}));
+        if (h.kind === "directory") { const is = folderIs(name); if (name === DRAWER) drawer = true; if (is === "open") dirs.push(name); else if (is === "one") files.push({ path: join(dir, name), size: 0, mtime: 0, stamp: "folder", folder: true }); }
+        else if (!isNoise(name)) wait.push((h as FileSystemFileHandle).getFile().then((f) => { files.push(this.entry(join(dir, name), f)); }, (e) => { if (!missing(e)) shut.push(name); }));
       }
       await Promise.all(wait);
     } catch (e) { if (missing(e)) return null; throw e; }
-    return { files, dirs };
+    return { files, dirs, shut, drawer };
   }
   watch(changed: (dirs: string[] | null) => void): () => void {
     if (typeof FileSystemObserver !== "function") throw new Error("This browser can't watch folders.");
-    const o = new FileSystemObserver((records) => { const dirs = records.map((r) => r.relativePathComponents).filter((p) => !(p[0] === DRAWER && p[1] !== "layout" && p[1] !== "proposals")); if (records.some((r) => r.type === "errored" || r.type === "unknown")) changed(null); else if (dirs.length) changed(dirs.map((p) => (p[0] === DRAWER ? DRAWER : p.slice(0, -1).join("/")))); });
+    const o = new FileSystemObserver((records) => { const dirs = records.map((r) => r.relativePathComponents).filter((p) => { const d = drawerOf(p); return !d || NEWS.has(d.part); }); if (records.some((r) => r.type === "errored" || r.type === "unknown")) changed(null); else if (dirs.length) changed(dirs.map((p) => { const d = drawerOf(p); return d ? join(d.at, DRAWER) : p.slice(0, -1).join("/"); })); });
     void o.observe(this.root, { recursive: true }).catch(() => {});
     return () => o.disconnect();
   }
@@ -82,13 +85,13 @@ export class PickedDisk implements Disk {
     }
     return (await this.stat(to))!;
   }
-  async trash(path: string): Promise<void> { const f = await (await this.file(path)).getFile(); await this.put(`${DRAWER}/trash/${Date.now()} ${baseOf(path)}`, f); await (await this.dir(dirOf(path))).removeEntry(baseOf(path)); }
+  async trash(path: string): Promise<void> { const f = await (await this.file(path)).getFile(); await this.put(inDrawer(dirOf(path), `trash/${Date.now()} ${baseOf(path)}`), f); await (await this.dir(dirOf(path))).removeEntry(baseOf(path)); }
 
   notes = {
-    list: async (dir: string): Promise<Note[]> => { const out: Note[] = []; try { for await (const h of (await this.dir(join(DRAWER, dir))).values()) if (h.kind === "file") { const f = await (h as FileSystemFileHandle).getFile(); out.push({ name: h.name, stamp: `${f.size}-${f.lastModified}` }); } } catch { /* nothing there yet */ } return out; },
-    read: async (name: string): Promise<Uint8Array | null> => { try { return new Uint8Array(await (await (await this.file(join(DRAWER, name))).getFile()).arrayBuffer()); } catch { return null; } },
-    write: async (name: string, bytes: Uint8Array): Promise<void> => this.put(join(DRAWER, name), bytes),
-    remove: async (name: string): Promise<void> => { await (await this.dir(join(DRAWER, dirOf(name)))).removeEntry(baseOf(name)).catch(() => {}); },
-    copy: async (path: string, name: string): Promise<void> => this.put(join(DRAWER, name), await (await this.file(path)).getFile()),
+    list: async (dir: string, at = ""): Promise<Note[]> => { const out: Note[] = []; try { for await (const h of (await this.dir(inDrawer(at, dir))).values()) if (h.kind === "file") { const f = await (h as FileSystemFileHandle).getFile(); out.push({ name: h.name, stamp: `${f.size}-${f.lastModified}`, size: f.size }); } } catch (e) { if (!missing(e)) throw e; /* nothing there yet */ } return out; },
+    read: async (name: string, at = ""): Promise<Uint8Array | null> => { try { return new Uint8Array(await (await (await this.file(inDrawer(at, name))).getFile()).arrayBuffer()); } catch (e) { if (missing(e)) return null; throw e; } },
+    write: async (name: string, bytes: Uint8Array, at = "", fresh = false): Promise<void> => { if (fresh) await this.write(inDrawer(at, name), bytes, null); else await this.put(inDrawer(at, name), bytes); },
+    remove: async (name: string, at = ""): Promise<void> => { await (await this.dir(dirOf(inDrawer(at, name)))).removeEntry(baseOf(name)).catch(() => {}); },
+    copy: async (path: string, name: string, at = ""): Promise<void> => this.put(inDrawer(at, name), await (await this.file(path)).getFile()),
   };
 }

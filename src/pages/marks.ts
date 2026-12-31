@@ -1,5 +1,6 @@
 // A rough picture of a page: a few hundred bytes that say where its lines of text are and how dark they look.
-import { type Mark, readMarks, SKETCH_H, SKETCH_W } from "../../shared/sketch.ts";
+import { type Mark, readMarks, setPage, SKETCH_H, SKETCH_W, writeMarks } from "../../shared/sketch.ts";
+import type { Page } from "./flatten.ts";
 
 export const isPicture = (look: string) => look.startsWith("data:");
 /** A picture that is written out in its address. Not every page may fetch those, so it is read by hand. */
@@ -17,6 +18,14 @@ export function sketch(g: CanvasRenderingContext2D | OffscreenCanvasRenderingCon
     if (m.tone !== tone) g.fillStyle = shade((tone = m.tone));
     g.fillRect(x + m.x * sx, y + m.y * sy, m.w * sx, Math.max(0.5, m.h * sy * 0.62));
   }
+}
+
+const pages = new WeakMap<Page, string>();
+/** One made from the words of a page that has been drawn. */
+export function sketchOf(page: Page): string {
+  let look = pages.get(page);
+  if (look === undefined) pages.set(page, (look = page.text ? writeMarks(setPage(page.text.split("\n").map((text) => ({ text, size: 15, after: 5 }))).marks) : ""));
+  return look;
 }
 
 const made = new Map<string, string>();

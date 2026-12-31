@@ -3,10 +3,12 @@ import { DesktopStore } from "../stores/desktop.ts";
 import type { WallInfo } from "../stores/store.ts";
 import { OwnStore, ownWalls, type OwnWall } from "../stores/own.ts";
 import { SignInNeeded, WebStore } from "../stores/web.ts";
-import { useWall, Wall } from "../wall.ts";
+import { onSwitch, useWall, Wall } from "../wall.ts";
 import { Bar } from "./bar.tsx";
 import { Minimap, Notices, WallMenu } from "./bits.tsx";
 import { Board } from "./board.tsx";
+import { Chosen, List } from "./list.tsx";
+import { Safe } from "./safe.tsx";
 import { Panel } from "./panels.tsx";
 import { Allow, BringDown, SignIn, Walls, Welcome } from "./screens.tsx";
 
@@ -14,6 +16,7 @@ type At = { is: "loading" } | { is: "welcome" } | { is: "bring" } | { is: "signi
 
 export function App() {
   const [at, setAt] = useState<At>({ is: "loading" });
+  useEffect(() => onSwitch((wall) => setAt({ is: "wall", wall })), []);
   useEffect(() => (window.wallDesktop ? desktop(new DesktopStore(window.wallDesktop), setAt) : web(setAt)), []);
   const desk = window.wallDesktop;
   if (at.is === "wall") return <Room key={at.wall.key} wall={at.wall} />;
@@ -65,11 +68,15 @@ function Room({ wall }: { wall: Wall }) {
   useWall(wall);
   const [slot, setSlot] = useState<HTMLElement | null>(null), [over, setOver] = useState(false), picker = useRef<HTMLInputElement>(null);
   const add = useCallback(() => picker.current?.click(), []);
+  useEffect(() => { wall.bump(); }, [wall]);
   useEffect(() => { document.title = wall.name ? `${wall.name} – FileWall` : "FileWall"; wall.arrive(); }, [wall]);
   useEffect(() => wall.store.on((e) => {
-    if (e.type === "vanished") wall.say(`${e.ids.length.toLocaleString()} files have disappeared from ${wall.parts.get(e.part)?.name ?? "the folder"}. They stay on the wall until you say so, in case a drive is unplugged.`, "warn", { label: "They were deleted", run: () => wall.store.confirmVanished?.(e.part) });
+    if (e.type === "vanished") wall.say(`${e.ids.length.toLocaleString()} files from ${wall.parts.get(e.part)?.name ?? "the folder"} aren’t there any more. They were deleted, they aren’t shared with you now, or a drive is unplugged. They stay on your wall until you say so.`, "warn", { label: "Take them off", run: () => wall.store.confirmVanished?.(e.part) });
     if (e.type === "command") wall.command(e.name, add);
   }), [wall, add]);
+  // Others have arranged this storage before. Only the person here knows whether one of them is theirs.
+  const asks = [...wall.parts.values()].find((p) => p.people?.length)?.id;
+  useEffect(() => { if (asks && !wall.panel && !wall.open) { wall.panel = { kind: "people", part: asks }; wall.bump(); } }, [wall, asks]);
   useEffect(() => {
     // Leaving for another tab or app is a good moment to have everything saved.
     const away = () => { if (document.hidden) void wall.flush(); }, warn = (e: BeforeUnloadEvent) => { if (wall.saving !== "saved" && wall.store.kind === "web") { void wall.flush(); e.preventDefault(); } };
@@ -81,8 +88,8 @@ function Room({ wall }: { wall: Wall }) {
     // A few at a time, so that a folder of films doesn't have to fit in memory all at once.
     const lost: string[] = [];
     for (let i = 0; i < list.length;) {
-      const files: { path: string; bytes: Uint8Array }[] = [];
-      for (let size = 0; i < list.length && files.length < 40 && size < 60e6; i++) { const { path, file } = list[i]!; try { files.push({ path, bytes: new Uint8Array(await file.arrayBuffer()) }); size += file.size; } catch { lost.push(file.name); } }
+      const files: { path: string; bytes: Uint8Array; at: number }[] = [];
+      for (let size = 0; i < list.length && files.length < 40 && size < 60e6; i++) { const { path, file } = list[i]!; try { files.push({ path, bytes: new Uint8Array(await file.arrayBuffer()), at: file.lastModified }); size += file.size; } catch { lost.push(file.name); } }
       if (list.length > 80) wall.say(`Adding ${list.length.toLocaleString()} files. They go up a few at a time.`);
       await wall.add(files, list.length > 40 ? null : at);
     }
@@ -104,13 +111,15 @@ function Room({ wall }: { wall: Wall }) {
   };
   const files = (e: React.DragEvent) => e.dataTransfer.types.includes("Files");
   return (
-    <div className={`room${over ? " over" : ""}`} onDragOver={(e) => { if (files(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; setOver(true); } }} onDragLeave={(e) => { if (!e.relatedTarget) setOver(false); }} onDrop={(e) => { if (files(e)) void drop(e); }}>
+    <div className={`room${over ? " over" : ""}${wall.listing ? " listing" : ""}${wall.sel.size > 1 && wall.chosen().length > 1 && !wall.open && !wall.reading ? " choosing" : ""}`} onDragOver={(e) => { if (files(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; setOver(true); } }} onDragLeave={(e) => { if (!e.relatedTarget) setOver(false); }} onDrop={(e) => { if (files(e)) void drop(e); }}>
       <Board wall={wall} bar={slot} />
+      {wall.listing && <Safe what="The list" close={() => wall.turnList(false)}><List wall={wall} /></Safe>}
       <Bar wall={wall} slot={setSlot} add={add} />
       {!wall.docs.size && <Empty wall={wall} add={add} />}
       <Minimap wall={wall} />
+      <Safe what="The selection" close={() => { wall.sel = new Set(); }}><Chosen wall={wall} /></Safe>
       <Notices wall={wall} />
-      <Panel wall={wall} />
+      <Safe what="This panel" close={() => { wall.panel = null; wall.bump(); }}><Panel wall={wall} /></Safe>
       <WallMenu wall={wall} add={add} />
       <input ref={picker} type="file" multiple hidden onChange={(e) => { const list = [...(e.target.files ?? [])].map((file) => ({ path: file.name, file })); e.target.value = ""; if (list.length) void bring(list, null); }} />
     </div>

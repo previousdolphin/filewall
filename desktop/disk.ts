@@ -5,7 +5,7 @@ import { constants, type FSWatcher, watch, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
-import { Changed, type Disk, DRAWER, type Entry, folderIs, isSystem, type Note } from "../shared/disk.ts";
+import { Changed, type Disk, DRAWER, drawerOf, type Entry, folderIs, isSystem, NEWS, type Note } from "../shared/disk.ts";
 import { baseOf, dirOf, extOf, isNoise, join, kindOf, staysIn } from "../shared/paths.ts";
 
 const AT_ONCE = 24;
@@ -15,6 +15,11 @@ const run = promisify(execFile);
 /** A Mac writes the same name in more than one way. */
 const alike = (a: string, b: string) => a.normalize("NFC").toLowerCase() === b.normalize("NFC").toLowerCase();
 const inside = (a: string, b: string) => a === b || a.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
+/** Only this means that something isn't there. Any other error means that nobody could look, and then nothing is concluded. */
+const absent = (e: unknown): boolean => ["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException)?.code ?? "");
+const orNull = (e: unknown): null => { if (absent(e)) return null; throw e; };
+/** With more than this many files in it that can't be looked at, a folder counts as closed. */
+const CLOSED = 20;
 
 export class LocalDisk implements Disk {
   readonly pace = 10;
@@ -48,7 +53,7 @@ export class LocalDisk implements Disk {
     const file = this.abs(rel);
     let at = file, rest = "", real = "";
     while (!real) {
-      real = await fs.realpath(at).catch(() => "");
+      real = await fs.realpath(at).catch((e: NodeJS.ErrnoException) => { if (absent(e) || e.code === "ELOOP") return ""; throw e; });
       if (real) break;
       if (await fs.lstat(at).catch(() => null)) throw new Error("there is a link that leads nowhere right now");
       if (at === path.dirname(at)) throw new Error("it isn't there");
@@ -60,23 +65,26 @@ export class LocalDisk implements Disk {
   }
   /** The folders outside this one that are shown in here as well. */
   get elsewhere(): string[] { return [...this.apps.values(), ...this.ways.values()]; }
-  private note(name: string): string { if (!staysIn(name)) throw new Error("that name leads out of the folder"); return this.abs(`${DRAWER}/${name}`); }
-  /** The same, once it is certain that no part of the drawer is a link. It would lead to files that aren't the wall's to change. */
-  private async drawer(name: string): Promise<string> {
-    const file = this.note(name), parts = [DRAWER, ...name.split("/")];
-    for (let n = 1; n <= parts.length; n++) { const st = await fs.lstat(path.join(this.root, ...parts.slice(0, n))).catch(() => null); if (!st) break; if (st.isSymbolicLink()) throw new Error(`${parts.slice(0, n).join("/")} is a link, and that isn't safe. Delete it, and the wall makes a folder of its own there`); }
-    return file;
+  /** A file in the drawer of a folder, once it is certain that no part of the drawer is a link. It would lead to files that aren't the wall's to change. */
+  private async drawer(name: string, at = ""): Promise<string> {
+    if (!staysIn(name) || (at && !staysIn(at))) throw new Error("that name leads out of the folder");
+    if (at) await this.here(at);
+    const home = this.abs(at), parts = [DRAWER, ...name.split("/")];
+    for (let n = 1; n <= parts.length; n++) { const st = await fs.lstat(path.join(home, ...parts.slice(0, n))).catch(() => null); if (!st) break; if (st.isSymbolicLink()) throw new Error(`${join(at, parts.slice(0, n).join("/"))} is a link, and that isn't safe. Delete it, and the wall makes a folder of its own there`); }
+    return path.join(home, ...parts);
   }
   /** Makes the folder for a file, but never the storage itself: a drive that isn't plugged in has to stay missing. */
   private async room(file: string): Promise<void> {
     await fs.access(this.root);
-    const made = await fs.mkdir(path.dirname(file), { recursive: true });
+    const made = await fs.mkdir(path.dirname(file), { recursive: true }), parts = file.split(path.sep), i = parts.lastIndexOf(DRAWER);
+    // Whoever may write in a folder may write in its drawer. Left alone, a new folder is only for the one who made it.
+    if (made && process.platform !== "win32" && i > 0) { const { mode } = await fs.stat(parts.slice(0, i).join(path.sep)); for (let n = i + 1; n < parts.length; n++) { const dir = parts.slice(0, n).join(path.sep); if (dir.length >= made.length) await fs.chmod(dir, mode & 0o7777).catch(() => {}); } }
     // A name with a dot in front is enough to hide a folder, except on Windows.
-    if (made && process.platform === "win32" && file.startsWith(path.join(this.root, DRAWER) + path.sep)) await run("attrib", ["+h", path.join(this.root, DRAWER)]).catch(() => {});
+    if (made && process.platform === "win32" && i > 0) await run("attrib", ["+h", parts.slice(0, i + 1).join(path.sep)]).catch(() => {});
   }
 
-  async walk(found: (files: Entry[]) => void, stop: () => boolean): Promise<{ blind: string[] }> {
-    const blind: string[] = [];
+  async walk(found: (files: Entry[]) => void, stop: () => boolean): Promise<{ blind: string[]; drawers: string[] }> {
+    const blind: string[] = [], drawers: string[] = [];
     let batch: Entry[] = [];
     await fs.readdir(this.root).catch((e) => { throw plainly(e); }); // if even this fails, the storage is away and nothing should be concluded
     this.ready = null;
@@ -91,8 +99,10 @@ export class LocalDisk implements Disk {
           busy++;
           this.list(dir).then((r) => {
             if (!r) return;
+            if (r.drawer) drawers.push(dir);
             for (const d of r.dirs) queue.push(join(dir, d));
-            for (const f of r.files) batch.push(f); for (const n of r.shut) blind.push(join(dir, n));
+            for (const f of r.files) batch.push(f);
+            if (r.shut.length > CLOSED) blind.push(dir); else for (const n of r.shut) blind.push(join(dir, n));
             if (batch.length >= 500) { found(batch); batch = []; }
           }, () => { blind.push(dir); }).finally(() => { busy--; next(); });
         }
@@ -101,18 +111,18 @@ export class LocalDisk implements Disk {
       next();
     });
     if (batch.length) found(batch);
-    return { blind };
+    return { blind, drawers };
   }
 
-  async look(dir: string): Promise<{ files: Entry[]; dirs: string[] } | null> {
+  async look(dir: string): Promise<{ files: Entry[]; dirs: string[]; drawer: boolean } | null> {
     const r = await this.list(dir);
-    return r && { files: r.files, dirs: [...r.dirs, ...r.shut, ...(dir ? [] : this.apps.keys())] };
+    return r && { drawer: r.drawer, files: r.files, dirs: [...r.dirs, ...r.shut, ...(dir ? [] : this.apps.keys())] };
   }
 
-  /** What is in one folder. Links that lead out of here come back in `shut`: they aren't followed, but nobody should think that there is nothing. */
-  private async list(dir: string): Promise<{ files: Entry[]; dirs: string[]; shut: string[] } | null> {
+  /** What is in one folder. Links that lead out of here come back in `shut`, and so do files that can't be looked at right now: they aren't shown, but nobody should think that there is nothing. */
+  private async list(dir: string): Promise<{ files: Entry[]; dirs: string[]; shut: string[]; drawer: boolean } | null> {
     await this.know();
-    const list = await fs.readdir(this.abs(dir), { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => { if (e.code === "ENOENT" || e.code === "ENOTDIR") return null; throw e; });
+    const list = await fs.readdir(this.abs(dir), { withFileTypes: true }).catch(orNull);
     if (!list) return null;
     const real = await this.here(dir), files: Entry[] = [], dirs: string[] = [], names: string[] = [], shut: string[] = [], linked: string[] = [], stubs: string[] = [], taken = this.taken();
     for (const e of list) {
@@ -127,14 +137,15 @@ export class LocalDisk implements Disk {
       if (!to) { if (!extOf(name)) shut.push(name.normalize("NFC")); continue; }
       if (!this.has(to) && !taken.some((w) => inside(to, w))) shut.push(name.normalize("NFC")); // anything else is on the wall already, where it really is
     }
+    const seen = (file: string, name: string) => fs.stat(path.join(this.abs(dir), file)).catch((e) => { if (!absent(e)) shut.push(name.normalize("NFC")); return null; });
     for (let i = 0; i < names.length; i += 64) {
       await Promise.all(names.slice(i, i + 64).map(async (name) => {
-        const st = await fs.stat(path.join(this.abs(dir), name)).catch(() => null);
+        const st = await seen(name, name);
         if (st) files.push(entry(join(dir, name.normalize("NFC")), st));
       }));
     }
-    for (const stub of stubs) { const name = STUB.exec(stub)![1]!, st = names.includes(name) || isNoise(name) ? null : await fs.stat(path.join(this.abs(dir), stub)).catch(() => null); if (st) files.push(inCloud(join(dir, name.normalize("NFC")), st)); }
-    return { files, dirs, shut };
+    for (const stub of stubs) { const name = STUB.exec(stub)![1]!, st = names.includes(name) || isNoise(name) ? null : await seen(stub, name); if (st) files.push(inCloud(join(dir, name.normalize("NFC")), st)); }
+    return { files, dirs, shut, drawer: list.some((e) => e.name === DRAWER && e.isDirectory()) };
   }
   /** Whether a real file or folder belongs here, and isn't in a part that is passed by. */
   private has(to: string): boolean { return [this.real, ...this.elsewhere].some((home) => inside(to, home) && (isSystem(home) || !isSystem(to)) && !path.relative(home, to).split(path.sep).some((p) => folderIs(p) === "skip")); }
@@ -177,20 +188,31 @@ export class LocalDisk implements Disk {
     const hit = (file: string | null) => {
       if (!file) { this.tell?.(null); return; }
       const parts = file.split(/[/\\]/).map((p) => p.normalize("NFC"));
-      if (!at && parts[0] === DRAWER ? parts[1] !== "layout" && parts[1] !== "proposals" : parts.slice(0, -1).some((p) => folderIs(p) === "skip") || (!isSystem(dir) && isSystem(path.join(dir, file)))) return;
-      this.tell?.([!at && parts[0] === DRAWER ? DRAWER : [...(at ? [at] : []), ...parts.slice(0, -1)].join("/")]);
+      const d = drawerOf(parts), way = d ? d.at.split("/").filter(Boolean) : parts.slice(0, -1);
+      if ((d && !NEWS.has(d.part)) || way.some((p) => folderIs(p) === "skip") || (!isSystem(dir) && isSystem(path.join(dir, file)))) return;
+      this.tell?.([[...(at ? [at] : []), ...way, ...(d ? [DRAWER] : [])].join("/")]);
     };
     const w = watch(dir, { recursive: true }, (_e, file) => hit(file === null ? null : String(file)));
     w.on("error", () => { w.close(); this.eyes.delete(at); });
     this.eyes.set(at, w);
   }
 
+  /** Null means that it certainly isn't there, or doesn't belong to this storage. Not being able to look is an error. */
   async stat(rel: string): Promise<Entry | null> {
-    if (!(await this.here(rel).catch(() => ""))) return null;
-    const st = await fs.stat(this.abs(rel)).catch(() => null);
-    if (st) return entry(rel, st);
-    const stub = await fs.stat(this.stub(rel)).catch(() => null);
-    return stub && inCloud(rel, stub);
+    let full = "";
+    try { full = await this.here(rel); } catch (e) { if ((e as NodeJS.ErrnoException).code) throw plainly(e); return null; }
+    if (!inside(full, this.real) && this.taken().some((w) => inside(full, w))) return null;
+    try {
+      const st = await fs.stat(this.abs(rel)).catch(orNull);
+      if (st) return entry(rel, st);
+      const stub = await fs.stat(this.stub(rel)).catch(orNull);
+      return stub && inCloud(rel, stub);
+    } catch (e) { throw plainly(e); }
+  }
+  /** A file is changed by putting a new one in its place, and the old one is kept beside it. So the folder has to allow it too. */
+  async may(rel: string): Promise<boolean> {
+    const file = await this.here(rel).catch(() => ""), can = (p: string) => fs.access(p, constants.W_OK).then(() => true, () => false);
+    return !!file && (await can(file)) && (await can(path.dirname(file)));
   }
   private stub(rel: string): string { const f = this.abs(rel); return path.join(path.dirname(f), `.${path.basename(f)}.icloud`); }
 
@@ -232,23 +254,28 @@ export class LocalDisk implements Disk {
     await this.here(dirOf(rel));
     try { await this.bin(this.abs(rel)); }
     catch {
-      const to = await this.drawer(`trash/${Date.now()} ${baseOf(rel)}`);
+      const to = await this.drawer(`trash/${Date.now()} ${baseOf(rel)}`, dirOf(rel));
       await this.room(to); await fs.rename(this.abs(rel), to);
     }
   }
 
   notes = {
-    list: async (dir: string): Promise<Note[]> => {
-      const at = await this.drawer(dir), names = await fs.readdir(at).catch(() => [] as string[]), out: Note[] = [];
-      for (const name of names) { const st = await fs.lstat(path.join(at, name)).catch(() => null); if (st?.isFile()) out.push({ name, stamp: `${st.size}-${st.mtimeMs}` }); }
+    list: async (dir: string, at = ""): Promise<Note[]> => {
+      const from = await this.drawer(dir, at), names = (await fs.readdir(from).catch(orNull)) ?? [], out: Note[] = [];
+      for (const name of names) { const st = await fs.lstat(path.join(from, name)).catch(orNull); if (st?.isFile()) out.push({ name, stamp: `${st.size}-${st.mtimeMs}`, size: st.size }); }
       return out;
     },
-    read: async (name: string): Promise<Uint8Array | null> => fs.readFile(await this.drawer(name)).then((b) => new Uint8Array(b), () => null),
-    write: async (name: string, bytes: Uint8Array): Promise<void> => { const file = await this.drawer(name); await this.room(file); await writeSafely(file, bytes); },
-    remove: async (name: string): Promise<void> => { await fs.rm(await this.drawer(name), { force: true }); },
+    read: async (name: string, at = ""): Promise<Uint8Array | null> => fs.readFile(await this.drawer(name, at)).then((b) => new Uint8Array(b), orNull),
+    write: async (name: string, bytes: Uint8Array, at = "", fresh = false): Promise<string> => {
+      const file = await this.drawer(name, at); await this.room(file);
+      // What another device left may still be on its way, with only a stand-in for it here.
+      if (fresh && (await fs.lstat(path.join(path.dirname(file), `.${path.basename(file)}.icloud`)).catch(orNull))) throw new Changed();
+      const st = await writeSafely(file, bytes, fresh); return `${st.size}-${st.mtimeMs}`;
+    },
+    remove: async (name: string, at = ""): Promise<void> => { await fs.rm(await this.drawer(name, at), { force: true }); },
     /** Under another name first, so that half a copy never looks like a whole one. */
-    copy: async (rel: string, name: string): Promise<void> => {
-      const from = await this.here(rel), file = await this.drawer(name), tmp = tmpFor(file);
+    copy: async (rel: string, name: string, at = ""): Promise<void> => {
+      const from = await this.here(rel), file = await this.drawer(name, at), tmp = tmpFor(file);
       await this.room(file);
       try { await fs.copyFile(from, tmp, constants.COPYFILE_FICLONE); const h = await fs.open(tmp, "r"); try { await h.sync(); } catch { /* some systems only sync what is open for writing */ } finally { await h.close(); } await fs.rename(tmp, file); } catch (e) { await fs.rm(tmp, { force: true }); throw e; }
     },
@@ -257,9 +284,9 @@ export class LocalDisk implements Disk {
 
 /** What to do about a folder that the system keeps closed. */
 function plainly(e: unknown): unknown {
-  const { code } = e as NodeJS.ErrnoException;
-  if (code === "EPERM" && process.platform === "darwin") return new Error("the Mac keeps it closed to this app. Allow it in System Settings, under Privacy & Security, Files and Folders");
-  return code === "EPERM" || code === "EACCES" ? new Error("you aren't allowed to open it") : code === "ENOENT" ? new Error("it isn't there") : e;
+  const { code } = e as NodeJS.ErrnoException, say = (text: string) => Object.assign(new Error(text), { code });
+  if (code === "EPERM" && process.platform === "darwin") return say("the Mac keeps it closed to this app. Allow it in System Settings, under Privacy & Security, Files and Folders");
+  return code === "EPERM" || code === "EACCES" ? say("you aren't allowed to open it") : code === "ENOENT" ? say("it isn't there") : e;
 }
 
 /** What an older Mac leaves behind when a file is only in iCloud: ".Letter.docx.icloud". */
@@ -275,24 +302,38 @@ async function anyDocument(dir: string, deep: number): Promise<boolean> {
 
 /** Cloud drives leave placeholders: full size, but nothing on the disk. Reading one downloads it. */
 const isAway = (st: Stats) => st.isFile() && st.blocks === 0 && st.size > 4096;
-const entry = (rel: string, st: Stats): Entry => ({ path: rel, size: st.isFile() ? st.size : 0, mtime: Math.round(st.mtimeMs), stamp: `${st.size.toString(36)}-${Math.round(st.mtimeMs).toString(36)}`, key: st.ino ? String(st.ino) : undefined, ...(isAway(st) ? { away: true } : {}), ...(st.isDirectory() ? { folder: true } : {}) });
+const entry = (rel: string, st: Stats): Entry => ({ path: rel, size: st.isFile() ? st.size : 0, mtime: Math.round(st.mtimeMs), stamp: `${st.size.toString(36)}-${Math.round(st.mtimeMs).toString(36)}`, key: st.ino ? `${st.ino}-${Math.round(st.birthtimeMs)}` : undefined, ...(isAway(st) ? { away: true } : {}), ...(st.isDirectory() ? { folder: true } : {}) });
 
 const tmpFor = (file: string) => path.join(path.dirname(file), `.${path.basename(file).slice(0, 60)}.${randomBytes(4).toString("hex")}.tmp`);
 /**
  * Writes beside the target and swaps it in, so a crash or a full disk can't leave half a document. `fresh` means that
  * there must be no such file yet, and `same` throws if someone else has saved in the meantime. What it gives back
  * describes the file as written here, even if someone else saves right after.
+ *
+ * A file that this person may only read stays as it is, although its folder would let another one take its place. And one
+ * that belongs to somebody else, or that has more than one name, is written into: another one in its place would have
+ * another owner, and the rights that come with that.
  */
 async function writeSafely(file: string, bytes: Uint8Array, fresh = false, same: () => Promise<void> = async () => {}): Promise<Stats> {
-  const tmp = tmpFor(file), was = await fs.stat(file).catch(() => null), mode = was?.mode ?? 0o644;
-  if (was && process.platform === "darwin" && (await fs.access(file, constants.W_OK).then(() => "", (e: NodeJS.ErrnoException) => e.code)) === "EPERM") throw new Error("it is locked. Unlock it in Finder, under Get Info");
+  const tmp = tmpFor(file), was = await fs.stat(file).catch(() => null), mode = was?.mode ?? 0o666, into = !!was && !fresh && (was.nlink > 1 || (!!process.getuid && was.uid !== process.getuid()));
+  if (was) try { await fs.access(file, constants.W_OK); } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EPERM" && process.platform === "darwin" && /chg/.test((await run("/usr/bin/stat", ["-f", "%Sf", file]).catch(() => ({ stdout: "" }))).stdout)) throw new Error("it is locked. Unlock it in Finder, under Get Info");
+    throw e;
+  }
   let st: Stats;
   try {
     // On a Mac, a copy takes along what isn't in the contents: tags, comments, and the day it was made.
     const like = !!was && process.platform === "darwin" && (await run("/bin/cp", ["-cp", file, tmp]).then(() => fs.chmod(tmp, mode | 0o600)).then(() => true, () => false));
     if (was && !like) await fs.rm(tmp, { force: true });
     const h = await fs.open(tmp, like ? "r+" : "wx", mode);
-    try { if (like) await h.truncate(0); await h.writeFile(bytes); if (like) await h.chmod(mode); await h.sync(); st = await h.stat(); } finally { await h.close(); }
+    try { if (like) await h.truncate(0); await h.writeFile(bytes); if (was && process.platform !== "win32") await h.chmod(mode); await h.sync(); st = await h.stat(); } finally { await h.close(); }
+    if (into) {
+      // The whole text lies beside it until this is done.
+      await same();
+      const g = await fs.open(file, "r+");
+      try { await g.truncate(0); await g.writeFile(bytes); await g.sync(); st = await g.stat(); } finally { await g.close(); }
+      await fs.rm(tmp, { force: true }); return st;
+    }
     for (let n = 0; ; n++) {
       await same();
       if (fresh) {

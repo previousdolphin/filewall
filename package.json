@@ -1,6 +1,6 @@
 {
   "name": "filewall",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "description": "Every document you have, already open on one wall. Desktop app and web app over the same files.",
   "type": "module",
@@ -10,14 +10,18 @@
     "@docx-editor.dev/fonts": "^2.46.0",
     "@docx-editor.dev/react": "^2.46.0",
     "@fontsource-variable/archivo": "^6.0.1",
+    "@vitejs/plugin-react": "^6.4.0",
     "d3-interpolate": "^3.0.2",
     "dompurify": "^3.5.2",
+    "esbuild": "^0.28.2",
     "fractional-indexing": "^4.0.0",
     "marked": "^18.4.4",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "three": "0.188.0"
+    "three": "0.188.0",
+    "vite": "^8.4.6",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^2.2.3",
@@ -28,24 +32,23 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@types/three": "0.188.0",
-    "@vitejs/plugin-react": "^6.4.0",
+    "@types/ws": "^8.5.10",
     "cf": "^1.4.0",
     "docx": "^9.22.0",
     "electron": "^45.8.2",
-    "esbuild": "^0.28.2",
     "playwright-core": "^1.66.1",
-    "typescript": "^7.1.2",
-    "vite": "^8.4.6"
+    "typescript": "^7.1.2"
   },
   "scripts": {
     "desktop": "npm run build:desktop && electron .",
     "build:desktop": "vite build --config vite.desktop.config.ts && node scripts/bundle.mjs",
     "app": "npm run build:desktop && node scripts/package.mjs",
     "web": "cf dev",
+    "serve": "node scripts/serve.mjs",
     "cloud": "node scripts/cloud.mjs",
     "blood": "node scripts/blood.mjs",
     "check": "tsc --noEmit -p . && tsc --noEmit -p cloud",
-    "test": "node --test test/lattice.test.ts test/text.test.ts test/kinds.test.ts test/glimpse.test.ts test/hostile.test.ts test/shape.test.ts test/things.test.ts test/safety.test.ts test/agents.test.ts test/proposals.test.ts test/index.test.ts test/many.test.ts"
+    "test": "node --test test/lattice.test.ts test/text.test.ts test/kinds.test.ts test/glimpse.test.ts test/hostile.test.ts test/shape.test.ts test/things.test.ts test/safety.test.ts test/place.test.ts test/sync.test.ts test/wall.test.ts test/agents.test.ts test/proposals.test.ts test/index.test.ts test/many.test.ts test/share.test.ts test/views.test.ts test/find.test.ts test/server.test.ts test/rclone.test.ts"
   },
   "license": "Apache-2.0",
   "engines": {

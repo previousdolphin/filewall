@@ -1,25 +1,31 @@
 // The wall's state and everything you can do to it. The components only draw this and call it.
 import type { Listed } from "../shared/proposals.ts";
-import { said, saidOf } from "../shared/rules.ts";
+import { Regex, WrongPattern } from "../shared/regex.ts";
+import { said, saidOf, type Sort } from "../shared/rules.ts";
 import { useSyncExternalStore } from "react";
 import { applyDrop, type Body, CELL_H, type Drop, dropAt, inRows, Lattice, PAGE_W, type Patch, type Rect, ROW, ROWS_PER_PAGE, STRIP, UNIT } from "../shared/lattice.ts";
-import { addressIn, baseOf, byName, dirOf, extOf, join, onlineOf, titleOf } from "../shared/paths.ts";
+import { addressIn, baseOf, byName, dirOf, extOf, join, kindOf, onlineOf, titleOf } from "../shared/paths.ts";
 import { sameFiles } from "../shared/insights.ts";
 import { outline, puzzle } from "../shared/shape.ts";
 import { boxOf, isShut, isThing, partsOf, SETS, spineKind, spineWide } from "../shared/things.ts";
 import type { Doc, Group, GroupPatch, MetaPatch } from "../shared/types.ts";
 import { type Cam, Camera, MAX_K, MIN_K } from "./camera.ts";
-import { finder, type Finder, type Hit, looksFor, pattern } from "./find.ts";
+import { around, byName as sift, type ByName, everywhere, type Filed, Names, type Outcome, type Query, worth } from "../shared/find.ts";
+import { finder, type Finder, type Hit, inWords, looksFor, NO_SIEVE, parse, type Sieve } from "./find.ts";
 import { type Region, regionsOf } from "./labels.ts";
 import { drawable, drawing, dropStill, editable, evict, keyOf, onStill, only, setUrgency, type Still, stillKeys, stillOf, sweep, want } from "./pages/shelf.ts";
 import { thumb, waitWhile } from "./pages/thumbs.ts";
 import type { DesktopStore } from "./stores/desktop.ts";
-import type { Found, Look, Part, Store, StoreEvent, SyncState, WallInfo } from "./stores/store.ts";
+import { madeHere } from "./made.ts";
+import { NOT_YOURS, SharedStore } from "./stores/shared.ts";
+import { lineFor } from "../shared/views.ts";
+import type { Shared, ViewDoc, ViewGroup } from "../shared/views.ts";
+import type { Look, Part, Store, StoreEvent, SyncState, WallInfo } from "./stores/store.ts";
 import { randomId } from "../shared/disk.ts";
 import { drafts } from "./stores/drafts.ts";
 import { offerDrafts } from "./stores/writing.ts";
 import { looks } from "./ui/look.ts";
-import { type Picked, type Plan, planView, type View } from "./view.ts";
+import { type Picked, type Plan, planView, sortOf, SORTS, type View } from "./view.ts";
 
 /** Up to this many windows are put up as real pages. More than that on one screen are drawn as a map. */
 export const FEW = 400;
@@ -48,13 +54,18 @@ export interface Sheet {
 }
 export type Saving = "saved" | "typing" | "saving" | "failed";
 export interface Notice { id: number; text: string; tone: "calm" | "warn"; act?: { label: string; run: () => void } }
+/** How the list is sorted. */
+export interface Order { by: "name" | "folder" | "kind" | "date" | "size" | "found"; down: boolean }
 export interface Menu { x: number; y: number; ids: string[]; group?: string }
 
 const COUNTS = "wall-page-counts";
 const ONLY_LOOKING = "This is only a way of looking. To move things, go back to your own arrangement.";
 
-/** Stops the last wall from listening once another one is open. */
-let heard: (() => void) | null = null;
+/** Stops the last wall, and the views that were open over it, from listening once another one is open. */
+let ears: (() => void)[] = [];
+/** Shows another wall in the window. The app says how. */
+let show: (w: Wall) => void = () => {};
+export const onSwitch = (fn: (w: Wall) => void): void => { show = fn; };
 
 export class Wall {
   readonly store: Store;
@@ -79,11 +90,9 @@ export class Wall {
   reading: string | null = null;
   saving: Saving = "saved";
   menu: Menu | null = null;
-  panel: { kind: "versions"; id: string } | { kind: "sync" } | { kind: "storage" } | { kind: "help" } | { kind: "look" } | { kind: "agents" } | { kind: "suggestions" } | { kind: "shape" } | { kind: "insights" } | { kind: "area"; id: string } | null = null;
+  panel: { kind: "versions"; id: string } | { kind: "sync" } | { kind: "storage" } | { kind: "help" } | { kind: "look" } | { kind: "agents" } | { kind: "suggestions" } | { kind: "shape" } | { kind: "insights" } | { kind: "area"; id: string } | { kind: "share" } | { kind: "shared" } | { kind: "people"; part: string } | null = null;
   /** Documents that are lit up, while the rest steps back. */
   spot: Picked | null = null;
-  /** Something to look for that wasn't typed. The box picks it up. */
-  wantText: string | null = null;
   renaming: string | null = null;
   notices: Notice[] = [];
   /** How each storage stands with its cloud, if it has one. */
@@ -109,7 +118,12 @@ export class Wall {
   private looks = new Map<string, Omit<Look, "id">>();
   private asked = new Set<string>();
   private toAsk = new Set<string>();
-  private found: { q: string; list: Found[] } | null = null;
+  private found: { q: string; out: Outcome | "failed" } | null = null;
+  private seeking: AbortController | null = null;
+  private names = new Names();
+  /** What the names say about the question, for as long as it stays the same and so do the files. */
+  private sifted: { by: ByName; turn: number } | null = null;
+  private filed: { turn: number; list: Filed[]; every: Set<string> } | null = null;
   /** Storages whose windows have been seen here before. A new one is flown to when it arrives. */
   private met = new Set<string>();
   private seq = 0;
@@ -124,12 +138,24 @@ export class Wall {
   /** What is being written, until it is saved. */
   readonly drafts = drafts;
 
-  constructor(store: Store, info: WallInfo) {
-    this.store = store; this.id = info.id;
-    heard?.();
-    heard = store.on((e) => this.hear(e));
+  /** The shared view that this is, and the wall it belongs to. */
+  readonly shared: SharedStore | null = null;
+  private below: Wall | null = null;
+  /** Another one is in the window. This one only keeps up with its files. */
+  private asleep = false;
+
+  constructor(store: Store, info: WallInfo, below: Wall | null = null) {
+    this.store = store; this.id = info.id; this.below = below;
+    if (below) { this.shared = store as SharedStore; this.shared.tell = () => { this.name = this.shared!.name; this.later(); }; } else { for (const off of ears) off(); ears = []; }
+    ears.push(store.on((e) => this.hear(e)));
     void this.askSuggested();
-    store.leaving = () => this.flush();
+    this.wake();
+    this.take(info);
+  }
+  /** It is this one that is in the window now. */
+  private wake(): void {
+    this.asleep = false;
+    this.store.leaving = () => this.flush();
     onStill((key) => this.drawn(key));
     setUrgency((id) => {
       const r = this.l.rect(id), s = this.camera.seen();
@@ -138,7 +164,73 @@ export class Wall {
       return -(dx + dy) * 1000 - (r.y + r.x / 10);
     }, () => this.camera.moving || performance.now() - this.typedAt < 800);
     waitWhile(() => this.camera.moving);
-    this.take(info);
+  }
+
+  // ── Shared views ──────────────────────────────────────────────────────────
+
+  /** By view, what was moved in it here and not shared with the others. */
+  unshared = new Map<string, Shared>();
+
+  /** The views that lie in the storages of this wall. */
+  views(): Doc[] { return [...(this.below ?? this).docs.values()].filter((d) => kindOf(d.path) === "view").sort((a, b) => byName(a.path, b.path)); }
+  /** One's own wall, also while a view is open over it. */
+  get under(): Wall { return this.below ?? this; }
+  /** Everything that has a place in the way of looking that is on. */
+  showing(): string[] { return this.inOrder([...this.docs.keys()].filter((id) => this.l.groupOf(id))); }
+  /**
+   * Where these documents hang right now, for a view. If they are only some of the wall, their groups move together,
+   * in the order they have here.
+   */
+  layoutOf(ids: string[]): { docs: ViewDoc[]; groups: ViewGroup[] } {
+    const lt = Date.now(), l = new Lattice(this.pagesOf), of = new Map<string, ViewGroup>(), docs: ViewDoc[] = [];
+    for (const id of ids) {
+      const d = this.docs.get(id), b = this.l.groupOf(id);
+      if (!d || !b || d.shut) continue;
+      const { grp, col, ord, rows, fit, min } = { ...d, ...this.plan?.places.get(id) }, line = lineFor(d, { grp, col, ord, rows, fit, min, shape: this.shapeOf(d) });
+      if (!of.has(b.id)) { const g = this.plan ? undefined : this.groups.get(b.id); of.set(b.id, { id: b.id, name: b.name, x: b.x, y: b.y, lt, gone: false, set: g?.set || (this.plan ? "" : this.areaOf(b.id).behind), box: g?.box ?? "" }); }
+      docs.push(line); l.setDoc({ ...line, path: d.path });
+    }
+    const groups = [...of.values()];
+    if (docs.length < this.showing().length) {
+      for (const g of groups) l.setGroup({ ...g, y: 0, x: 0 });
+      l.update();
+      const size = (g: ViewGroup) => { const b = l.group(g.id)!; return { w: b.w, h: b.h }; }, area = groups.reduce((s, g) => { const { w, h } = size(g); return s + (w + 3) * UNIT * ((h + 4) * ROW); }, 0), wide = Math.sqrt(area * 1.7) / UNIT;
+      let x = 0, y = 0, tall = 0;
+      for (const g of groups.sort((a, b) => a.y - b.y || a.x - b.x)) { const { w, h } = size(g); if (x && x + w > wide) { x = 0; y += tall + 4; tall = 0; } g.x = x; g.y = y; x += w + 3; tall = Math.max(tall, h); }
+    }
+    return { docs, groups };
+  }
+  /** Shows the documents the way somebody else has laid them out. It is a wall of its own, over this one. */
+  async openView(id: string): Promise<void> {
+    if (this.below) { const b = this.below; await this.leaveView(); return b.openView(id); }
+    const d = this.docs.get(id);
+    if (!d) return;
+    try {
+      if (!(await this.flush())) return;
+      const s = await SharedStore.open(this.store, this, d, { free: (view) => madeHere().includes(view), mine: this.unshared.get(id) }), w = new Wall(s, s.info(), this);
+      this.asleep = true; this.menu = null; this.panel = null; ears.push(() => s.stop());
+      show(w);
+    } catch (e) { this.say(`${baseOf(d.path)} couldn't be opened: ${e instanceof Error ? e.message : e}`, "warn"); }
+  }
+  /** What was moved in the view that is open goes to everybody who opens it. */
+  async shareView(): Promise<void> {
+    const s = this.shared;
+    if (!s) return;
+    await s.share();
+    if (s.keeping === "here") this.say(`You can’t change ${s.name} for the others. You can keep a copy of your own.`, "warn", { label: "Keep a copy", run: () => this.copyView() });
+    else if (!s.changed) this.say("Saved. Everyone who opens this view sees it like this now.");
+    this.bump();
+  }
+  /** A view of one's own that starts out like this one. */
+  copyView(): void { this.sel.clear(); this.panel = { kind: "share" }; this.bump(); }
+  /** Back to one's own wall, which is as it was. */
+  async leaveView(): Promise<void> {
+    const b = this.below, s = this.shared;
+    if (!b || !s || !(await this.flush())) return;
+    await s.keep();
+    if (s.changed) { b.unshared.set(s.file, s.v); b.say(`What you moved in ${s.name} is there again when you come back, until you close FileWall. The others don’t see it.`); } else b.unshared.delete(s.file);
+    s.stop(); this.asleep = true; b.wake(); b.relayout(); b.ask();
+    show(b);
   }
 
   /** The storage that most needs attention speaks for all of them. */
@@ -173,7 +265,7 @@ export class Wall {
     this.name = info.name; this.parts = new Map(info.parts.map((p) => [p.id, p]));
     this.changed();
     this.docs = new Map(info.docs.map((d) => [d.id, d])); this.groups = new Map(info.groups.map((g) => [g.id, g]));
-    this.sel.clear(); this.undoStack = []; this.redoStack = []; this.leaf.clear(); this.before.clear(); this.sheets = []; this.find = null; this.panel = null; this.menu = null;
+    this.sel.clear(); this.undoStack = []; this.redoStack = []; this.leaf.clear(); this.before.clear(); this.sheets = []; this.find = null; this.typed = ""; this.sieve = NO_SIEVE; this.listing = this.fromList = false; this.panel = null; this.menu = null;
     for (const g of info.groups) this.own.setGroup(g);
     for (const d of info.docs) { this.own.setDoc(d); this.met.add(d.part ?? ""); }
     this.relayout();
@@ -188,8 +280,9 @@ export class Wall {
   }
   /** Called once the window is up: go back to where you were last time, or show everything. */
   arrive(): void {
+    if (this.here) return; // back from a shared view: everything is where it was
     this.here = true;
-    const c = this.camera, key = `wall-view:${this.id}`;
+    const c = this.camera, key = `wall-view:${this.id}${this.shared ? `:${this.shared.v.id}` : ""}`;
     let was: { x: number; y: number; k: number } | null = null;
     try { was = JSON.parse(localStorage.getItem(key) ?? "null"); } catch { /* nothing saved */ }
     c.set(this.start());
@@ -197,13 +290,13 @@ export class Wall {
     if (was && this.docs.size) { c.set({ k: was.k, x: c.w / 2 - was.x * was.k, y: c.h / 2 - was.y * was.k }); let some = false; this.l.inside(c.seen(), () => { some = true; }); if (!some) this.whole(); }
     c.on((moving) => { if (moving) return; this.ask(); this.stillReading(); if (this.docs.size && !this.viewed) try { const m = c.toWorld(c.w / 2, c.h / 2); localStorage.setItem(key, JSON.stringify({ ...m, k: c.cam.k })); } catch { /* private window */ } });
     this.ask();
-    void offerDrafts(this);
+    if (!this.shared) void offerDrafts(this);
   }
 
   /** From the desktop app's menu. */
   command(name: string, add: () => void): void {
-    const ids = [...this.sel], run: Record<string, () => void> = {
-      new: () => void this.newDocument(), add, find: () => this.askFind(), undo: () => (this.open ? this.open.history?.("undo") : this.undo()), redo: () => (this.open ? this.open.history?.("redo") : this.redo()), whole: () => this.whole(), actual: () => this.actualSize(), in: () => this.step(1), out: () => this.step(-1),
+    const ids = this.chosen(), run: Record<string, () => void> = {
+      new: () => void this.newDocument(), add, find: () => this.askFind(), undo: () => (this.open ? this.open.history?.("undo") : this.undo()), redo: () => (this.open ? this.open.history?.("redo") : this.redo()), list: () => this.turnList(), whole: () => this.whole(), actual: () => this.actualSize(), in: () => this.step(1), out: () => this.step(-1),
       area: () => { this.areaMode = true; }, storage: () => { this.panel = { kind: "storage" }; }, group: () => this.group(ids), cloud: () => { this.panel = { kind: "sync" }; }, help: () => { this.panel = { kind: "help" }; }, look: () => { this.panel = { kind: "look" }; }, agents: () => { this.panel = { kind: "agents" }; }, suggestions: () => { this.panel = { kind: "suggestions" }; },
       flush: () => void this.flush().catch(() => false).then((ok) => (this.store as DesktopStore).bridge.call("flushed", ok)),
     };
@@ -212,6 +305,7 @@ export class Wall {
   }
 
   private hear(e: StoreEvent): void {
+    if (this.asleep && e.type === "ask") return;
     if (e.type === "ask" && ["where", "show", "group", "layout", "shape", "puzzle", "dress"].includes(e.what)) {
       const { bridge } = this.store as DesktopStore;
       try { void bridge.call("answered", e.ask, this.forAgent(e.what, e.data)); } catch (x) { void bridge.call("answered", e.ask, null, x instanceof Error ? x.message : String(x)); }
@@ -219,13 +313,14 @@ export class Wall {
     }
     if (e.type === "ask" && e.what === "save") { void this.flush().catch(() => false).then((ok) => (this.store as DesktopStore).bridge.call("answered", e.ask, ok)); return; }
     if (e.type === "did") { this.say(`${e.by}: ${e.say}`, "calm", e.can ? { label: "Undo", run: () => void (this.store as DesktopStore).bridge.call("undoAgent", e.n).then((t) => this.say(String(t)), (x) => this.say(x instanceof Error ? x.message : String(x), "warn")) } : /^(Put|Changed)/.test(e.say) ? { label: "Undo", run: () => this.undo() } : undefined); return; }
+    if (this.asleep && !["rows", "part", "parts", "read", "sync"].includes(e.type)) return;
     if (e.type === "suggestions" || e.type === "parts") void this.askSuggested();
-    if (e.type === "rows" || e.type === "parts") this.changed();
+    if (e.type === "rows" || e.type === "parts") this.changed(e.type === "parts" || e.docs.some((d) => { const was = this.docs.get(d.id); return !was || !!d.gone || was.path !== d.path || was.part !== d.part || was.shut !== d.shut; }));
     if (e.type === "rows") {
       const fresh = new Set<string>();
       for (const g of e.groups) { const m = this.groups.get(g.id); if (!m || g.lt >= m.lt) { this.groups.set(g.id, g); this.own.setGroup(g); } }
       for (const d of e.docs) {
-        if (d.gone) { this.docs.delete(d.id); this.sel.delete(d.id); this.own.dropDoc(d.id); this.looks.delete(d.id); continue; }
+        if (d.gone) { this.docs.delete(d.id); this.sel.delete(d.id); this.own.dropDoc(d.id); this.looks.delete(d.id); this.names.drop(d.id); continue; }
         if (this.docs.get(d.id)?.stamp !== d.stamp) this.asked.delete(d.id);
         this.docs.set(d.id, d); this.own.setDoc(d);
         const part = d.part ?? "";
@@ -234,14 +329,14 @@ export class Wall {
       this.relayout();
       // The first windows of a storage: show where they are.
       if (fresh.size) { const c = this.camera, r = this.met.size > 1 ? this.around((d) => fresh.has(d.part ?? "")) : null, to = c.fit(r ?? this.l.bounds, { pad: 44, max: 1 }); if (r) c.fly(to); else c.set(to); }
-      this.ask();
-    } else if (e.type === "part") { this.parts.set(e.part.id, e.part); this.later(); }
+      this.ask(); this.lookSoon();
+    } else if (e.type === "part") { if (this.parts.get(e.part.id)?.name !== e.part.name) this.changed(true); this.parts.set(e.part.id, e.part); this.later(); }
     else if (e.type === "parts") {
       if (e.name) this.name = e.name;
       this.parts = new Map(e.parts.map((p) => [p.id, p]));
       for (const d of [...this.docs.values()]) if (d.part && !this.parts.has(d.part)) { this.docs.delete(d.id); this.sel.delete(d.id); this.own.dropDoc(d.id); this.met.delete(d.part); }
-      this.relayout();
-    } else if (e.type === "read") { for (const id of e.ids) this.asked.delete(id); if (this.find) this.lookSoon(true); if (e.ids.length) this.later(); }
+      this.relayout(); this.lookSoon();
+    } else if (e.type === "read") { for (const id of e.ids) this.asked.delete(id); this.askAgain(); if (e.ids.length) this.later(); }
     else if (e.type === "sync") { this.syncs.set(e.part ?? "", e.sync); this.later(); }
     else if (e.type === "notice") this.say(e.text, e.tone);
   }
@@ -263,12 +358,14 @@ export class Wall {
 
   /** Has pages drawn, nearest first: every page of a small wall, or whatever is close enough to read on a large one. */
   private ask(): void {
-    if (!this.here && !this.few) return; // nobody knows yet which part will be looked at
+    if (this.asleep || !this.here && !this.few) return; // nobody knows yet which part will be looked at
     if (this.afar.size && this.camera.cam.k * PAGE_W >= 44) this.l.inside(this.camera.seen(), (id) => { if (this.afar.delete(id)) this.shrink(id); });
     const writing = this.open?.id, job = (d: Doc) => { if (d.id !== writing && drawable(d) && !stillOf(keyOf(d))) want({ id: d.id, key: keyOf(d), path: d.path, read: () => this.store.read(d.id).then((r) => r.bytes), picture: () => this.store.picture(d.id, true).catch(() => "") }); };
     if (this.few) { for (const d of this.docs.values()) job(d); return; }
     const near = new Set<string>(), s = this.camera.seen(), c = this.camera;
     if (c.cam.k * PAGE_W >= READABLE) this.l.inside({ x: s.x - s.w * 0.5, y: s.y - s.h * 0.5, w: s.w * 2, h: s.h * 2 }, (id) => near.add(id));
+    // Whoever spread out a long document wants to see its pages, also from farther away. A few of them, or it would never end.
+    else if (c.cam.k * PAGE_W >= 11) this.l.inside(s, (id, _x, _y, _rows, wide) => { if (wide > 1 && near.size < 6) near.add(id); });
     only(near);
     for (const id of near) { const d = this.docs.get(id); if (d) job(d); }
     if (stillKeys().length > FEW * 1.5) for (const key of evict(FEW)) { const id = key.slice(0, key.indexOf(".")); if (id !== writing) this.before.delete(id); }
@@ -313,20 +410,22 @@ export class Wall {
   private drawn(key: string): void {
     const id = key.slice(0, key.indexOf(".")), d = this.docs.get(id), s = stillOf(key);
     if (!d || !s || keyOf(d) !== key) return;
-    const old = this.before.get(id);
+    const old = this.before.get(id), had = this.pagesOf(id);
     if (old && old.key !== key) dropStill(old.key);
     this.before.set(id, s);
     const n = Math.max(1, s.pages.length);
     if (this.counts.get(key) !== n) {
       const held = this.pin(d.fit && this.written.has(id) ? [id] : []);
       this.counts.delete(key); this.counts.set(key, n); this.saveCounts();
-      this.changed(); this.own.recount(id); this.plan?.l.recount(id);
+      // Mostly it is as long as it was thought to be, and then no way of looking has to be sorted again.
+      if (had !== n) this.changed();
+      this.own.recount(id); this.plan?.l.recount(id);
       this.measure();
       // Writing made it longer. It stays where it is, even if a neighbour was moved more recently.
       const slid = held.filter((h) => { const g = this.own.group(h.id); return g && (g.x !== h.x || g.y !== h.y); });
       if (slid.length) { for (const g of slid) { const row = { ...this.groups.get(g.id)!, ...g, lt: Date.now() }; this.groups.set(g.id, row); this.own.setGroup(row); } this.measure(); void this.store.patch([], slid).catch(() => {}); }
     }
-    if (this.find) this.lookSoon(false);
+    this.lookSoon();
     this.later();
   }
   private saveTimer = 0;
@@ -345,17 +444,22 @@ export class Wall {
 
   private cameFrom: Cam | null = null;
   private planned = 0;
+  /** How long the last sorting took. */
+  private sorting = 0;
   /** Goes up whenever a file, its place or its length changes. An arrangement from before that is out of date. */
   private edits = 0;
   private planOf = { as: "", turn: -1 };
   private lastPlan: { as: string; turn: number; plan: Plan } | null = null;
-  private changed(): void { this.edits++; this.lastPlan = null; }
+  /** Goes up when a file comes, goes, or is called something else. Hundreds of thousands of names are put in order for each. */
+  private files = 0;
+  private changed(files = false): void { this.edits++; if (files) this.files++; this.lastPlan = null; }
   private replan(now = false): void {
     // Nothing moves while someone is writing, and a very large wall isn't sorted again for every single file.
-    const wait = now ? 0 : this.open ? 1000 : this.docs.size > 3000 ? Math.max(0, 900 - (performance.now() - this.planned)) : 0;
+    const wait = now ? 0 : this.open ? 1000 : this.docs.size > 3000 ? Math.max(0, Math.max(900, this.sorting * 6) - (performance.now() - this.planned)) : 0;
     clearTimeout(this.planTimer);
     if (wait) { this.planTimer = window.setTimeout(() => { if (this.plan) { this.replan(); this.bump(); } }, wait); return; }
-    this.planned = performance.now();
+    const began = performance.now();
+    this.planned = began;
     // Going back and forth between two ways of looking: the one before is still there, unless a file has changed since.
     const as = this.view.pick ? "" : `${this.view.by} ${this.view.only ?? ""}`, left = this.plan && this.planOf.as ? { ...this.planOf, plan: this.plan } : null, had = now && as && this.lastPlan?.as === as && this.lastPlan.turn === this.edits ? this.lastPlan.plan : null;
     this.lastPlan = left?.turn === this.edits && left.as !== as ? left : this.lastPlan?.turn === this.edits && this.lastPlan.as !== as ? this.lastPlan : null;
@@ -363,6 +467,7 @@ export class Wall {
     if (had) { this.plan = had; return; }
     const several = this.parts.size > 1, { by, only } = this.view;
     this.plan = by === "folder" && !only && !this.view.pick ? null : planView(this.view, by === "folder" ? this.own.inOrder(this.docs.keys()).map((id) => this.docs.get(id)!) : [...this.docs.values()], (d) => (several ? (this.parts.get(d.part ?? "")?.name ?? "") : ""), this.pagesOf);
+    this.planned = performance.now(); this.sorting = this.planned - began;
   }
   private planTimer = 0;
   /** The way of looking that is being worked out right now. */
@@ -387,7 +492,7 @@ export class Wall {
     // Your own arrangement comes back where you left it.
     this.camera.set(this.viewed || !this.cameFrom ? this.start() : this.cameFrom);
     if (!this.viewed) { this.cameFrom = null; this.notices = this.notices.filter((n) => n.text !== ONLY_LOOKING); }
-    if (this.find) this.look(this.find.q);
+    if (this.find) this.look(this.typed);
     this.ask(); this.bump();
   }
   /** The page that is open can be written in, now or as soon as its editor is there. */
@@ -406,7 +511,7 @@ export class Wall {
   }
   private map: { rev: number; of: Lattice | null; list: Region[] } = { rev: -1, of: null, list: [] };
   /** Folders as areas of the wall, for finding your way from far off. */
-  regions(): Region[] { if (this.map.rev !== this.l.rev || this.map.of !== this.l) this.map = { rev: this.l.rev, of: this.l, list: regionsOf(this) }; return this.map.list; }
+  regions(): Region[] { if (this.map.rev !== this.l.frames || this.map.of !== this.l) this.map = { rev: this.l.frames, of: this.l, list: regionsOf(this) }; return this.map.list; }
   /** The window at a spot on the wall. */
   at(x: number, y: number): { id: string; title: boolean } | null { let hit: { id: string; title: boolean } | null = null; this.l.inside({ x, y, w: 0.01, h: 0.01 }, (id, _x, top) => { hit = { id, title: y - top < STRIP }; }); return hit; }
   /** The document nearest the middle of the screen, once someone has gone closer to a part of the wall. New ones are put beside it. */
@@ -424,7 +529,7 @@ export class Wall {
   /** `first` is a group that is being put down. It stays exactly there, and whatever it lands on makes room. */
   change(p: Patch, how: "do" | "undo" | "redo" = "do", first?: string): void {
     if (!p.docs.length && !p.groups.length) return;
-    this.changed();
+    this.changed(p.docs.some((d) => d.path !== undefined));
     const back: Patch = { docs: [], groups: [] }, touched = new Set<string>(), shown = new Map(this.own.bodies.map((b) => [b.id, { x: b.x, y: b.y }]));
     for (const m of p.docs) {
       const d = this.docs.get(m.id);
@@ -543,8 +648,10 @@ export class Wall {
     const { id } = patch.groups[0]!;
     patch.groups[0]!.name = "New group";
     this.change(patch, "do", id);
-    this.renaming = `g:${id}`;
     this.sel.clear();
+    // From the list, over to where the new group stands. It is waiting for a name there.
+    const made = this.own.group(id); if (this.listing) { this.turnList(false); if (made) this.zoomTo(this.own.frame(made)); }
+    this.renaming = `g:${id}`;
     this.bump();
   }
   /** What stands on the wall in place of its page: a case, a book, or nothing special. */
@@ -614,12 +721,12 @@ export class Wall {
     const d = this.docs.get(id);
     this.renaming = null;
     this.bump();
-    if (!d || !name.trim() || name.trim() === titleOf(d.path)) return;
+    if (!d || d.shut || !name.trim() || name.trim() === titleOf(d.path)) return;
     this.change({ docs: [{ id, path: join(dirOf(d.path), `${name.trim()}${extOf(d.path) ? `.${extOf(d.path)}` : ""}`) }], groups: [] });
   }
 
   async remove(ids: string[]): Promise<void> {
-    const docs = ids.map((i) => this.docs.get(i)).filter((d) => d !== undefined), names = docs.map((d) => baseOf(d.path)), what = names.length === 1 ? names[0] : `${names.length} documents`, { store } = this;
+    const docs = ids.map((i) => this.docs.get(i)).filter((d) => d !== undefined), names = docs.map((d) => baseOf(d.path) || "That place"), what = names.length === 1 ? names[0] : `${names.length} documents`, { store } = this;
     if (!names.length) return;
     if (this.open && ids.includes(this.open.id)) await this.close();
     this.sheets = this.sheets.filter((q) => !ids.includes(q.id));
@@ -628,13 +735,13 @@ export class Wall {
       await this.store.remove(ids);
       if (!store.putBack) { this.say(`${what} moved to the trash.`); return; }
       const gone = docs.filter((d) => !this.docs.has(d.id)), back = () => { store.putBack!(gone).then(() => this.say(`${what} ${gone.length === 1 ? "is" : "are"} back.`), (e) => this.say(`That didn't work: ${e instanceof Error ? e.message : e}`, "warn", { label: "Try again", run: back })); };
-      if (gone.length) this.say(`${what} deleted from this wall.`, "calm", { label: "Put back", run: back });
+      if (gone.length) this.say(this.shared ? `${what} taken out of this view. The ${gone.length === 1 ? "file stays" : "files stay"} where ${gone.length === 1 ? "it is" : "they are"}.` : `${what} deleted from this wall.`, "calm", { label: "Put back", run: back });
     } catch (e) { this.say(`Couldn't remove it: ${e instanceof Error ? e.message : e}`, "warn"); }
   }
 
-  async add(files: { path: string; bytes: Uint8Array }[], place: { x: number; y: number } | null): Promise<void> {
+  async add(files: { path: string; bytes: Uint8Array; at?: number }[], place: { x: number; y: number } | null): Promise<void> {
     const made: Doc[] = [], under = place && this.at(place.x, place.y), part = (under ? this.docs.get(under.id) : this.middle())?.part;
-    for (const f of files) try { made.push(await this.store.create(f.path, f.bytes, null, part)); } catch (e) { this.say(`${baseOf(f.path)} wasn't added: ${e instanceof Error ? e.message : e}`, "warn"); }
+    for (const f of files) try { made.push(await this.store.create(f.path, f.bytes, null, part, f.at)); } catch (e) { this.say(`${baseOf(f.path)} wasn't added: ${e instanceof Error ? e.message : e}`, "warn"); }
     if (!made.length) return;
     await Promise.all(made.map((d) => this.arrived(d.id)));
     const ids = made.map((d) => d.id);
@@ -711,7 +818,10 @@ export class Wall {
   openDoc(id: string, page: number, at: { x: number; y: number } | null): void {
     const d = this.docs.get(id);
     if (!d) return;
+    if (d.shut) { this.sel = new Set([id]); this.say(NOT_YOURS); this.bump(); return; }
+    if (kindOf(d.path) === "view") { void this.openView(id); return; }
     const was = this.open;
+    if (was?.id !== id && this.reading !== id) this.fromList = false;
     if (was && was.id !== id) void this.close();
     if (d.min) this.minimize([id], false);
     const c = this.cell(id, page);
@@ -739,6 +849,7 @@ export class Wall {
     if (edit) {
       if (s) Object.assign(s, { phase: "flying", page, at, k: z }); else this.sheets = [...this.sheets, (s = { key: ++this.seq, id, page, at, k: z, phase: "flying", save: null, turn: null, history: null })];
     }
+    if (edit) void this.store.mayChange?.(id).then((can) => { if (this.fixed.has(id) === can) { if (can) this.fixed.delete(id); else this.fixed.add(id); this.bump(); } }, () => {});
     this.bump();
     cam.fly(to, () => { if (s?.phase === "flying") { s.phase = "open"; this.bump(); } });
   }
@@ -781,6 +892,8 @@ export class Wall {
     this.bump();
     if (to) this.camera.fly(to); else if (g) this.zoomTo(this.l.frame(g));
   }
+  /** Somebody clicked beside the page they were reading. The wall stays where it is, as it does after writing. */
+  letGo(): void { if (this.reading) { this.reading = null; this.cameUp = null; this.bump(); } }
   /** Below this nobody reads or writes. A narrow phone shows a whole page smaller than that. */
   get small(): number { return Math.min(0.42, (this.camera.w / PAGE_W) * 0.86); }
   /** Someone went somewhere else without saying so. */
@@ -818,6 +931,8 @@ export class Wall {
     // The copy takes the place of the original on screen, so nothing moves under your hands.
     if (a && b && s.phase === "open") this.camera.set({ k, x: x + (a.x - b.x) * k, y: y + (a.y - b.y) * k });
   }
+  /** Documents that this person can read and not change, as far as that is known. */
+  fixed = new Set<string>();
   setSaving(v: Saving): void { if (this.saving !== v) { this.saving = v; this.bump(); } }
 
   step(by: 1 | -1): void {
@@ -855,58 +970,255 @@ export class Wall {
     if (this.menu) this.menu = null;
     else if (this.panel) this.panel = null;
     else if (this.areaMode) this.areaMode = false;
-    else if (this.open) void this.close();
-    else if (this.find) this.find = null;
+    else if (this.open) this.back();
+    else if (this.reading && this.fromList) this.back();
+    else if (this.find || this.typed) this.clearFind();
     else if (this.spot) this.spot = null;
     else if (this.reading) this.stepBack();
     else if (this.sel.size) this.sel.clear();
+    else if (this.listing) this.turnList(false);
     else this.whole();
     this.bump();
   }
 
   // ── Search ────────────────────────────────────────────────────────────────
 
-  look(q: string): void {
-    if (q) this.spot = null;
-    if (!looksFor(q)) { this.find = this.found = null; this.bump(); return; }
-    const here = (id: string) => !this.plan || !!this.l.slot(id);
-    const drawn = stillKeys().map((key) => key.slice(0, key.indexOf("."))).filter(here).filter((id) => { const d = this.docs.get(id), s = d && stillOf(keyOf(d)); return s && !s.part; }).map((id) => { const { pages, more } = stillOf(keyOf(this.docs.get(id)!))!; return { id, pages, more }; });
-    const all = drawn.length >= this.docs.size && !drawn.some((d) => d.more);
-    const re = pattern(q), names = new Set<string>(), hit = (s: string) => { re.lastIndex = 0; return re.test(s); }, up = (path: string) => dirOf(path).split("/").join(" / ");
-    for (const d of this.docs.values()) if (hit(titleOf(d.path)) && here(d.id)) names.add(d.id);
-    const regions = this.regions().filter((r) => r.name && hit(r.name)), own = new Set(regions.map((r) => r.own));
-    const areas = [...regions.map((r) => ({ key: r.key, name: r.name, where: up(r.key.slice(r.key.indexOf(":") + 1)), rect: r.rect })), ...this.l.bodies.filter((b) => b.name && !own.has(b.id) && hit(b.name)).map((b) => ({ key: b.id, name: b.name, where: up(dirOf(((d) => (d ? this.pathOf(d) : ""))(this.docs.get(b.cols[0]?.ids[0] ?? "")))) , rect: this.l.frame(b) }))];
-    this.find = finder(q, drawn, this.found?.q === q ? this.found.list.filter((f) => here(f.id)) : all ? [] : null, names, areas, (ids) => this.l.inOrder(ids), this.find);
-    if (!all && this.found?.q !== q) this.lookSoon(true);
+  // ── The list ──────────────────────────────────────────────────────────────
+
+  /** The same documents as rows, with the wall behind them. */
+  listing = false;
+  /** A document was opened from the list, so that is where the way back leads. */
+  fromList = false;
+  private order: Order = { by: "name", down: false };
+  /** While words are looked for, the best come first, until somebody wants another order. */
+  private byBest = true;
+  ordered(): Order { return this.find?.query.any.length ? (this.byBest ? { by: "found", down: true } : this.order) : this.order.by === "found" ? { by: "name", down: false } : this.order; }
+  sortBy(by: Order["by"]): void {
+    const is = this.ordered();
+    this.byBest = by === "found";
+    if (by !== "found") this.order = { by, down: is.by === by ? !is.down : by === "date" || by === "size" };
     this.bump();
   }
-  /** Looks again shortly: more pages have been drawn, or (`ask`) more documents have been read. */
-  private lookSoon(ask: boolean): void {
-    clearTimeout(this.findTimer);
-    this.findTimer = window.setTimeout(async () => {
-      const q = this.find?.q;
-      if (!q) return;
-      if (ask) { const list = await this.store.find(q).catch(() => []); if (this.find?.q !== q) return; this.found = { q, list }; }
-      this.look(q);
-    }, ask ? 130 : 200);
+  private table: { as: string; find: Finder | null; ids: string[] } = { as: "", find: null, ids: [] };
+  private ranks: { turn: number; of: Map<string, number> } = { turn: -1, of: new Map() };
+  /** Names in the order of the alphabet, with 2 before 10. Worked out once, and good until a file changes. */
+  private rankOf(): Map<string, number> {
+    if (this.ranks.turn === this.files) return this.ranks.of;
+    const list = [...this.docs.values()].filter((d) => !d.shut).map((d) => ({ id: d.id, k: titleOf(d.path).normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase().replace(/\d+/g, (n) => n.padStart(12, "0")) })).sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : 0));
+    this.ranks = { turn: this.files, of: new Map(list.map((q, i) => [q.id, i])) };
+    return this.ranks.of;
   }
+  private tallied: { turn: number; of: Tallied } | null = null;
+  /** How many documents there are in each folder and of each kind, and the years they are from. */
+  tally(): Tallied {
+    if (this.tallied?.turn === this.files) return this.tallied.of;
+    const count = this.counting();
+    for (const d of this.docs.values()) if (!d.shut) count.add(d);
+    return (this.tallied = { turn: this.files, of: count.done() }).of;
+  }
+  private counting(): { add(d: Doc): void; done(): Tallied } {
+    const own = new Map<string, number>(), dirs = new Map<string, number>(), kinds = new Map<Sort, number>(), years = new Set<number>();
+    return {
+      add: (d) => { const dir = dirOf(this.hung(d)), k = sortOf(d.path); own.set(dir, (own.get(dir) ?? 0) + 1); kinds.set(k, (kinds.get(k) ?? 0) + 1); if (d.at) years.add(new Date(d.at).getFullYear()); },
+      done: () => {
+        for (const [dir, n] of own) { const bits = dir ? dir.split("/") : []; for (let i = 1; i <= Math.min(3, bits.length); i++) { const p = bits.slice(0, i).join("/"); dirs.set(p, (dirs.get(p) ?? 0) + n); } }
+        return { dirs: [...dirs], kinds, years: [...years].sort((a, b) => b - a) };
+      },
+    };
+  }
+  private picked: { rows: string[] | null; sel: Set<string>; size: number; rev: number; ids: string[] } | null = null;
+  /** What is selected and can be seen, in its order. Whatever is done to a selection is done to these and no others. */
+  chosen(): string[] {
+    const { sel } = this, rows = this.listing ? this.rows() : null, was = this.picked;
+    if (!sel.size) return [];
+    if (was && was.rows === rows && was.sel === sel && was.size === sel.size && was.rev === this.rev) return was.ids;
+    const ids = rows ? rows.filter((id) => sel.has(id)) : this.inOrder(sel);
+    this.picked = { rows, sel, size: sel.size, rev: this.rev, ids };
+    return ids;
+  }
+  /** What the list shows, in its order. */
+  rows(): string[] {
+    const f = this.find, o = this.ordered(), as = `${this.edits} ${o.by} ${o.down} ${this.view.by} ${this.view.only ?? ""} ${this.view.pick?.name ?? ""}${this.view.pick?.ids.size ?? ""}`;
+    if (this.table.as === as && this.table.find === f) return this.table.ids;
+    let ids: string[];
+    if (o.by === "found") ids = this.hits();
+    else {
+      const rank = this.rankOf(), up = o.down ? -1 : 1, list: { id: string; k: number; r: number }[] = [], dirs = new Map<string, number>(), kinds = Object.keys(SORTS);
+      if (o.by === "folder") { for (const d of this.docs.values()) dirs.set(dirOf(this.hung(d)), 0); [...dirs.keys()].sort(byName).forEach((d, i) => dirs.set(d, i)); }
+      for (const d of this.docs.values()) {
+        if (d.shut || (f && !f.lit(d.id)) || (this.plan && !this.plan.paths.has(d.id))) continue;
+        const r = rank.get(d.id) ?? 0;
+        list.push({ id: d.id, r, k: o.by === "date" ? d.at : o.by === "size" ? d.size : o.by === "folder" ? dirs.get(dirOf(this.hung(d)))! : o.by === "kind" ? kinds.indexOf(sortOf(d.path)) : r });
+      }
+      ids = list.sort((a, b) => (a.k - b.k) * up || a.r - b.r).map((q) => q.id);
+    }
+    this.table = { as, find: f, ids };
+    return ids;
+  }
+  private summed: { ids: string[]; bytes: number } = { ids: [], bytes: 0 };
+  sum(ids: string[]): number { if (this.summed.ids !== ids) { let bytes = 0; for (const id of ids) bytes += this.docs.get(id)?.size ?? 0; this.summed = { ids, bytes }; } return this.summed.bytes; }
+  /** The line around the first match in a document. */
+  bitOf(id: string): string {
+    const f = this.find, d = this.docs.get(id), said = f?.said.get(id)?.bit;
+    if (said || !f?.on.has(id) || !d) return said ?? "";
+    for (const p of stillOf(keyOf(d))?.pages ?? []) { const at = f.query.near?.exec(p.text)?.index ?? f.query.spans(p.text, 1)[0]?.[0]; if (at !== undefined) return around(p.text, at); }
+    return "";
+  }
+  turnList(on = !this.listing): void {
+    if (on && this.open) void this.close();
+    this.listing = on; this.fromList = false; this.reading = null; this.renaming = null; this.areaMode = false;
+    if (!on && this.sel.size) { const r = this.l.rect([...this.sel][0]!); if (r) this.zoomTo(r, 0.8); }
+    this.bump();
+  }
+  /** Goes from the list to the document on the wall. The way back leads to the list again. */
+  openFromList(id: string): void {
+    const d = this.docs.get(id);
+    if (!d) return;
+    this.listing = false; this.reach(id);
+    if (!this.l.slot(id)) this.setView({ by: "folder", only: null, pick: null });
+    const page = this.find?.first(id).page ?? 0;
+    this.openDoc(id, page > 0 ? page : this.firstOf(id), null);
+    if (this.open?.id === id || this.reading === id) this.fromList = true;
+  }
+  /** Out of the document that is open, to where it was opened from. */
+  back(): void {
+    const list = this.fromList;
+    if (this.open) void this.close(); else this.stepBack();
+    if (list) { this.fromList = false; this.listing = true; }
+    this.bump();
+  }
+
+  /** What is in the box, and what was chosen beside it. */
+  typed = "";
+  sieve: Sieve = NO_SIEVE;
+  /** What is wrong with the pattern in the box. */
+  wrong = "";
+  /** How long the last answer took. What takes long isn't asked again for every document that has been read. */
+  private took = 0;
+  /** Where a document hangs, with the name of its storage if there are several. */
+  hung(d: Doc): string { const p = this.parts.size > 1 && this.parts.get(d.part ?? "")?.name; return p ? `${p}/${d.path}` : d.path; }
+  /** Chooses something beside the box: a folder, a kind, a time, or how the words are meant. */
+  sift(to: Partial<Sieve>): void { this.sieve = { ...this.sieve, ...to }; this.look(this.typed); }
+  /** Nothing is looked for any more. How the words are meant stays. */
+  clearFind(): void { this.sieve = { ...this.sieve, in: "", kind: "", when: "" }; this.look(""); }
+  look(typed: string): void {
+    this.typed = typed; this.wrong = "";
+    const text = inWords(typed, this.sieve), q = parse(text);
+    if (text) this.spot = null;
+    if (this.asking && this.asking !== text) { clearTimeout(this.findTimer); this.seeking?.abort(); this.asking = ""; }
+    // What stands in the box is read as it is, before it is made part of a line: a backslash at its end isn't finished yet.
+    if (this.sieve.how === "pattern" && typed.trim()) try { new Regex(typed.trim(), !this.sieve.strict); } catch (e) { if (!(e instanceof WrongPattern)) throw e; this.wrong = e.message; this.find = this.found = null; this.bump(); return; }
+    if (typed.trim() && q.wrong) { this.wrong = q.wrong; this.find = this.found = null; this.bump(); return; }
+    if (!looksFor(text)) { this.find = this.found = null; this.bump(); return; }
+    const by = this.byName(q), on = (id: string) => !!this.l.slot(id), here = this.plan ? new Set([...by.ok].filter(on)) : by.ok, names = new Set(this.plan ? [...by.all].filter(on) : by.all);
+    const drawn = !q.any.length ? [] : stillKeys().map((key) => key.slice(0, key.indexOf("."))).filter((id) => { if (!here.has(id)) return false; const d = this.docs.get(id), s = d && stillOf(keyOf(d)); return s && !s.part; }).map((id) => { const d = this.docs.get(id)!, { pages, more } = stillOf(keyOf(d))!; return { id, path: this.hung(d), pages, more }; });
+    const all = (!q.any.length && !q.not.length) || (q.any.length > 0 && drawn.length >= here.size && !drawn.some((d) => d.more)), up = (path: string) => dirOf(path).split("/").join(" / ");
+    // Folders are only offered while words are looked for in names as well, and not for a file with certain traits.
+    const hit = (s: string) => !q.sieved && q.any.some((r) => r.every((t) => t.how !== "pattern" && t.named(s)));
+    const regions = this.regions().filter((r) => r.name && hit(r.name)), own = new Set(regions.map((r) => r.own));
+    const areas = [...regions.map((r) => ({ key: r.key, name: r.name, where: up(r.key.slice(r.key.indexOf(":") + 1)), rect: r.rect })), ...this.l.bodies.filter((b) => b.name && !own.has(b.id) && hit(b.name)).map((b) => ({ key: b.id, name: b.name, where: up(dirOf(((d) => (d ? this.pathOf(d) : ""))(this.docs.get(b.cols[0]?.ids[0] ?? "")))) , rect: this.l.frame(b) }))];
+    const known = this.found?.q === text ? this.among(this.found.out, here) : null;
+    this.find = finder(q, drawn, known ?? (all ? { found: new Map(), no: new Set(), share: by.share ?? null } : null), names, areas, (ids) => this.l.inOrder(ids), this.find);
+    if (!known && (!all || this.find.slow)) { this.find.busy = true; this.askSoon(text, 130); }
+    // What the list doesn't show any more isn't selected any more either.
+    else if (this.listing && this.sel.size) { const rows = new Set(this.rows()); for (const id of [...this.sel]) if (!rows.has(id)) this.sel.delete(id); }
+    this.bump();
+  }
+  /** Somebody is about to search. With very many files, getting their names and folders ready takes half a second, so it happens now and in small steps, and typing doesn't hang. */
+  async readyToFind(): Promise<void> {
+    const turn = this.files;
+    if (this.readied === turn || this.docs.size < 5000) return;
+    this.readied = turn;
+    const list: Filed[] = [], count = this.counting();
+    let rested = performance.now();
+    for (const d of [...this.docs.values()]) {
+      if (d.shut) continue;
+      list.push(this.onFile(d)); count.add(d);
+      if (performance.now() - rested < 8) continue;
+      await new Promise((ok) => setTimeout(ok)); if (turn !== this.files) return; rested = performance.now();
+    }
+    if (this.filed?.turn !== turn) this.filed = { turn, list, every: new Set(list.map((f) => f.id)) };
+    if (this.tallied?.turn !== turn) this.tallied = { turn, of: count.done() };
+  }
+  private readied = -1;
+  private onFile(d: Doc): Filed { return new OnFile(d.id, this.names.of(d.id, d.path, this.parts.size > 1 ? this.parts.get(d.part ?? "")?.name : ""), this.docs); }
+  private byName(q: Query): ByName {
+    // Only when it was changed is another question than what it is called.
+    const timed = q.from > -Infinity || q.to < Infinity || q.but.time.length > 0, turn = timed ? this.edits : this.files;
+    if (this.sifted?.by.q === q && this.sifted.turn === turn) return this.sifted.by;
+    if (this.filed?.turn !== this.files) {
+      const list = [...this.docs.values()].filter((d) => !d.shut).map((d) => this.onFile(d));
+      this.filed = { turn: this.files, list, every: new Set(list.map((d) => d.id)) };
+    }
+    const by = sift(q, this.filed.list, this.filed.every); this.sifted = { by, turn };
+    return by;
+  }
+  /** Only what hangs here now. */
+  private among(out: Outcome | "failed", here: Set<string>): Outcome | "failed" { return out === "failed" || (!this.plan && this.sifted?.by.ok === here && [...out.found.keys()].every((id) => here.has(id))) ? out : { ...out, found: new Map([...out.found].filter(([id]) => here.has(id))) }; }
+  private lookTimer = 0;
+  /** Looks again with what is known: pages have been drawn, or files have come, gone or been renamed. A question that is under way goes on. */
+  private lookSoon(): void {
+    if (!this.find || this.lookTimer) return;
+    this.lookTimer = window.setTimeout(() => { this.lookTimer = 0; if (!this.find) return; const from = performance.now(); this.look(this.typed); this.looked = performance.now() - from; }, Math.max(200, this.looked * 5));
+  }
+  private looked = 0;
+  /** What the index is being asked, or is about to be. */
+  private asking = "";
+  /** More has been read since then. */
+  private stale = false;
+  private askSoon(q: string, wait: number): void {
+    if (this.asking === q) return;
+    clearTimeout(this.findTimer); this.seeking?.abort();
+    this.asking = q;
+    const mine = (this.seeking = new AbortController());
+    this.findTimer = window.setTimeout(async () => {
+      this.stale = false;
+      const from = performance.now(), out = await everywhere(this.byName(parse(q)), (t, parts) => this.store.find(t, parts, mine.signal)).catch((e) => { if (!mine.signal.aborted) console.warn(e); return "failed" as const; });
+      if (mine.signal.aborted) return;
+      this.asking = ""; this.seeking = null; this.took = performance.now() - from;
+      if (this.find?.q !== q) return;
+      this.found = { q, out };
+      this.look(this.typed);
+      if (this.stale) this.askAgain();
+    }, wait);
+  }
+  /** More texts have been read. The same question is asked once more, but never before the last answer is here. */
+  private askAgain(): void { if (!this.find) return; if (this.asking) this.stale = true; else this.askSoon(this.find.q, Math.max(130, this.took * 4)); }
+  /** Everything that was found, the best first. */
+  hits(): string[] {
+    const f = this.find;
+    if (!f) return [];
+    if (this.ranked?.on === f.on) return this.ranked.ids;
+    const n = (id: string) => (f.on.get(id) ?? []).reduce((a, b) => a + b, 0), at = (id: string) => this.docs.get(id)?.at ?? 0, how = new Map<string, number>();
+    for (const id of new Set([...f.names, ...f.on.keys()])) how.set(id, worth(f.names.has(id) && f.query.any.length > 0, f.said.get(id) ?? { id, n: n(id) }));
+    // Of two that are just as good, the newer one.
+    const ids = [...how].sort((a, b) => b[1] - a[1] || at(b[0]) - at(a[0])).map(([id]) => id);
+    this.ranked = { on: f.on, ids };
+    return ids;
+  }
+  private ranked: { on: Finder["on"]; ids: string[] } | null = null;
+  /** Shows only what was found, side by side. */
+  onlyFound(): void { const f = this.find; if (!f) return; const ids = new Set([...f.names, ...f.on.keys()]), name = this.typed.trim() || "What was found"; this.look(""); this.clearFind(); this.setView({ by: "folder", only: null, pick: { name, ids } }); }
   /** Types a word into the box for you. */
-  findFor(q: string): void { this.spot = null; if (this.view.pick || this.view.only) this.setView({ only: null, pick: null }); this.wantText = q; this.look(q); this.whole(); }
+  findFor(q: string): void { this.spot = null; if (this.view.pick || this.view.only) this.setView({ only: null, pick: null }); this.sieve = NO_SIEVE; this.look(q); this.whole(); }
   /** Lights some documents up where they hang, and steps back far enough to see them. */
   shine(to: Picked | null): void {
-    if (to && (this.find || this.view.pick)) { this.find = null; if (this.view.pick) this.setView({ by: "folder", only: null, pick: null }); }
+    if (to) this.listing = false;
+    if (to && (this.find || this.view.pick)) { this.clearFind(); if (this.view.pick) this.setView({ by: "folder", only: null, pick: null }); }
     this.spot = to; this.sel.clear();
     if (to) { let r: Rect | null = null; for (const id of to.ids) { const q = this.l.rect(id); if (q) { const x = Math.min(r?.x ?? q.x, q.x), y = Math.min(r?.y ?? q.y, q.y); r = { x, y, w: Math.max(r ? r.x + r.w : 0, q.x + q.w) - x, h: Math.max(r ? r.y + r.h : 0, q.y + q.h) - y }; } } if (r) this.zoomTo(r, 0.6); }
     this.bump();
   }
   /** Puts what is lit up side by side, for as long as you like. Your own arrangement stays as it was. */
   gather(): void { const { spot } = this; if (spot) this.setView({ by: "folder", only: null, pick: spot }); }
-  goTo(id: string): void { this.reach(id); const r = this.l.rect(id); if (!r) return; this.sel = new Set([id]); this.zoomTo(r, 0.8); this.bump(); }
+  goTo(id: string): void { this.listing = false; this.reach(id); const r = this.l.rect(id); if (!r) return; this.sel = new Set([id]); this.zoomTo(r, 0.8); this.bump(); }
   /** Documents that are the same, byte for byte. */
   async same(): Promise<string[][]> { return this.store.same ? this.store.same().catch(() => []) : (await sameFiles([...this.docs.values()], () => Promise.resolve(""))).sets; }
+  /** The hits one after the other, on the wall. */
   nextHit(by: 1 | -1): void { const h = this.find?.step(by); if (h) this.visit(h); }
   /** Goes to a match, or to the top of a document whose name matches. */
   visit(h: Hit): void {
+    this.listing = false;
     if (this.find) this.find.now = h;
     this.bump();
     const c = this.cell(h.id, Math.max(0, h.page));
@@ -932,5 +1244,13 @@ export class Wall {
 }
 
 function readCounts(): [string, number][] { try { return JSON.parse(localStorage.getItem(COUNTS) ?? "[]") as [string, number][]; } catch { return []; } }
+
+interface Tallied { dirs: [string, number][]; kinds: Map<Sort, number>; years: number[] }
+/** A document as the search sees it. Its name is looked up once, and when it was changed each time. */
+class OnFile implements Filed {
+  readonly id: string; readonly name: Filed["name"]; private docs: Map<string, Doc>;
+  constructor(id: string, name: Filed["name"], docs: Map<string, Doc>) { this.id = id; this.name = name; this.docs = docs; }
+  get at(): number { return this.docs.get(this.id)?.at ?? 0; }
+}
 
 export function useWall(w: Wall): number { return useSyncExternalStore(w.subscribe, () => w.rev); }

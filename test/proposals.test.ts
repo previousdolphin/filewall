@@ -30,8 +30,10 @@ async function computer(dir: string, name: string, answer: (what: string, data: 
   return { place, hub, all, agents, use, id: (p: string) => place.at(p)!.id, look: async () => { await place.scan(); await all.look(place.id); }, close: () => place.close() };
 }
 const read = (dir: string, p: string) => fs.readFile(path.join(dir, p), "utf8");
-const everything = async (dir: string) => { const out: Record<string, string> = {}; for (const f of (await fs.readdir(dir, { recursive: true, withFileTypes: true })).filter((e) => e.isFile())) { const p = path.relative(dir, path.join(f.parentPath, f.name)); if (!p.startsWith(".wall")) out[p] = await read(dir, p); } return out; };
-const drawer = async (dir: string) => (await fs.readdir(path.join(dir, ".wall/proposals")).catch(() => [])).sort();
+const everything = async (dir: string) => { const out: Record<string, string> = {}; for (const f of (await fs.readdir(dir, { recursive: true, withFileTypes: true })).filter((e) => e.isFile())) { const p = path.relative(dir, path.join(f.parentPath, f.name)); if (!p.split(path.sep).includes(".wall")) out[p] = await read(dir, p); } return out; };
+/** Every suggestion and answer, whichever folder's drawer it is in. */
+const drawers = async (dir: string) => (await fs.readdir(dir, { recursive: true, withFileTypes: true })).filter((e) => e.isFile() && e.parentPath.endsWith(path.join(".wall", "proposals"))).map((e) => path.join(e.parentPath, e.name)).sort((a, b) => (path.basename(a) < path.basename(b) ? -1 : 1));
+const drawer = async (dir: string) => (await drawers(dir)).map((f) => path.basename(f));
 
 test("nobody answers: no document changes, the suggestion survives a restart, and yes still works later", async () => {
   const dir = await folder(), a = await computer(dir, "Studio"), was = await everything(dir);
@@ -80,7 +82,7 @@ test("yes twice, or after a crash between the file and the answer, does it once"
   await a.use("edit_document", { id: a.id("Notes.md"), find: "salt", replace: "sea salt" }); await b.look(); const id = a.all.list()[0]!.id;
   await Promise.all([a.agents.answer(id, true), a.agents.answer(id, true)]); await b.agents.answer(id, true);
   assert.equal((await read(dir, "Notes.md")).match(/sea salt/g)!.length, 1); assert.doesNotMatch(await read(dir, "Notes.md"), /sea sea/);
-  for (const f of await drawer(dir)) if (f.includes("~")) await fs.rm(path.join(dir, ".wall/proposals", f));
+  for (const f of await drawers(dir)) if (path.basename(f).includes("~")) await fs.rm(f);
   await fs.appendFile(path.join(dir, "Notes.md"), "more\n");
   const c = await computer(dir, "Third"); assert.equal((await c.all.show(id)).ops[0]!.state, "already"); await c.agents.answer(id, true); assert.equal((await read(dir, "Notes.md")).match(/salt/g)!.length, 1);
   for (const x of [a, b, c]) await x.close();

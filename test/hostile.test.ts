@@ -16,7 +16,7 @@ import { readIwork } from "../shared/iwork.ts";
 import { mailHtml, readMail } from "../shared/mail.ts";
 import { addressOf, unescape } from "../shared/net.ts";
 import { Box } from "../shared/ole.ts";
-import type { Place, Row } from "../shared/place.ts";
+import { Place as Shelf, type Place, type Row } from "../shared/place.ts";
 import { readRtf } from "../shared/rtf.ts";
 import { s3From } from "../shared/s3.ts";
 import { setPage } from "../shared/sketch.ts";
@@ -98,6 +98,45 @@ test("a file that brings the app down is tried once more on its own, and then le
 test("quitting in the middle of a file says nothing against it", async () => {
   const keeper = new Memory(), s = await Skimmer.start(shelf([row("slow", 1)]), keeper, { most: 1, near: true, read: () => new Promise(() => {}) }, () => {});
   await nap(50); const noted = () => [...keeper.rows.values()].find((r) => r.how < 0)!.stamp; assert.match(noted(), /slow/); s.stop(); await nap(10); assert.equal(noted(), "[]");
+});
+/** A real storage in memory, whose line can drop. */
+async function lineTo(n: number) {
+  const files = new Map<string, Entry>(Array.from({ length: n }, (_, i) => [`F${i % 9}/n${i}.md`, { path: `F${i % 9}/n${i}.md`, size: 20, mtime: 1e12 + i, stamp: `s${i}` }])), w = { up: true, shut: new Set<string>(), files };
+  const disk = { pace: 60, flat: true, walk: async (f: (e: Entry[]) => void) => { if (!w.up) throw new Error("no line"); f([...files.values()]); return { blind: [], drawers: [] }; }, stat: async (p: string) => files.get(p) ?? null, read: async (p: string) => { if (!w.up || w.shut.has(p)) throw new Error("the connection dropped"); return { bytes: text(p), entry: files.get(p)! }; }, write: async () => {}, move: async () => {}, trash: async () => {}, notes: { list: async () => [], read: async () => { if (!w.up) throw new Error("no line"); return null; }, write: async () => {}, remove: async () => {}, copy: async () => {} } } as unknown as Disk;
+  const place = await Shelf.open(disk, { device: "S", name: "B", watch: false }); await place.scan();
+  const read = async (d: Row): Promise<Skim> => ({ text: new TextDecoder().decode((await disk.read(d.path)).bytes), pages: 1, look: "" }), until = async (what: () => boolean) => { for (let i = 0; i < 400 && !what(); i++) await nap(5); };
+  return { ...w, w, place, read, until };
+}
+test("contents that can't be had right now aren't taken for empty ones, and are read when the storage is back", async () => {
+  const { w, place, read, until } = await lineTo(400), keeper = new Memory(), of = () => [...keeper.rows.values()].filter((r) => r.how > 0); let asked = 0;
+  const s = await Skimmer.start(place, keeper, { most: 1, near: true, read: async (d) => { asked++; if (asked === 60) w.up = false; await nap(0); return read(d); } }, () => {});
+  await until(() => !w.up); await nap(700); const then = asked; assert.ok(then < 80, `after a few tries it waits, and doesn't go through all of them: ${then}`); assert.ok(of().length < 70 && of().every((r) => r.skim.text), "nothing is noted as read that wasn't");
+  await place.scan(); await nap(50); assert.equal(asked, then, "still away"); w.up = true; await place.scan(); await until(() => s.count[0] === 400); await nap(500);
+  assert.deepEqual(s.count, [400, 400]); assert.equal(of().length, 400); assert.ok(of().every((r) => r.skim.text)); s.stop(); await place.close();
+});
+test("files that can't be opened hold up nobody, and are given up after a few tries until they change", async () => {
+  const { w, place, read, until } = await lineTo(200), keeper = new Memory(), tried = new Map<string, number>(); for (let i = 150; i < 200; i++) w.shut.add(`F${i % 9}/n${i}.md`);
+  const s = await Skimmer.start(place, keeper, { most: 1, near: true, read: async (d) => { tried.set(d.path, (tried.get(d.path) ?? 0) + 1); return read(d); } }, () => {}); await until(() => s.count[0] === 150); assert.deepEqual(s.count, [150, 200], "the newest ones can't be opened, and the others are read all the same");
+  for (let i = 0; i < 8; i++) { await place.scan(); await nap(60); } assert.deepEqual(s.count, [150, 150]); assert.equal(Math.max(...tried.values()), 5);
+  w.shut.clear(); const f = w.files.get("F6/n195.md")!; w.files.set(f.path, { ...f, stamp: "new" }); await place.scan(); await until(() => s.count[0] === 151); assert.deepEqual(s.count, [151, 151]); s.stop(); await place.close();
+});
+test("what was read and can't be written down is kept, tried again, and brings nothing down", async () => {
+  const { place, read, until } = await lineTo(300), keeper = new Memory(), keep = keeper.keepSkims.bind(keeper); let full = true, asked = 0; keeper.keepSkims = (l, how) => { if (full) throw new Error("database or disk is full"); keep(l, how); };
+  const s = await Skimmer.start(place, keeper, { most: 1, near: true, read: async (d) => { asked++; return read(d); } }, () => {}); await nap(700); assert.ok(asked < 300, "it doesn't go on reading into memory"); assert.equal(keeper.rows.size, 0);
+  full = false; (s as unknown as { save(): void }).save(); await until(() => s.count[0] === 300); await nap(500); assert.equal([...keeper.rows.values()].filter((r) => r.how > 0).length, 300); s.stop(); await place.close();
+});
+test("how much has been read is always the sum of all documents, whatever happens to them", async () => {
+  const { place, read, until } = await lineTo(60), rnd = (n: number) => Math.floor(Math.random() * n), have = new Memory(), s = await Skimmer.start(place, have, { most: 2, near: true, read }, () => {}); await until(() => s.count[0] === 60);
+  for (let k = 0; k < 300; k++) {
+    const d = place.live()[rnd(place.docs.size)]!, what = rnd(6); let gone = false;
+    if (what === 0) place.set(d, { stamp: `n${k}` }); else if (what === 1) place.set(d, { away: d.away ? undefined : true }); else if (what === 2) place.set(d, { lost: d.lost ? undefined : 1 }); else if (what === 3) place.set(d, { size: rnd(2) ? 20 : 9e9 }); else if (what === 4 && place.docs.size > 20) { place.forget(d); gone = true; } else place.add({ ...d, id: `made${k}`, path: `made/${k}.md` });
+    if (!gone) place.publish([d.id, `made${k}`]); if (rnd(3) === 0) await nap(1);
+  }
+  await nap(100); const all = place.live().filter((d) => !d.away && !d.lost && d.size < 1e9); assert.deepEqual(s.count, [all.length, all.length]); assert.equal(place.distant, place.live().filter((d) => d.away).length); s.stop(); await place.close();
+});
+test("the thread that reads tells a file it can't get from one it can't make sense of", async () => {
+  const r = new Readers(new URL("../desktop/reader.ts", import.meta.url).pathname), file = join(box, "torn.docx"); writeFileSync(file, "this is no document");
+  assert.equal(await r.read({ path: "gone.md", file: join(box, "gone.md") }), undefined); assert.equal(await r.read({ path: "torn.docx", file }), null); r.stop();
 });
 test("a file that wants all the memory only loses its thread", async () => {
   const file = join(box, "reader.mjs"); writeFileSync(file, `import { parentPort as p } from "node:worker_threads"; p.on("message", ({ n, path }) => { if (path === "bad") { const all = []; for (;;) all.push(new Array(1e6).fill(n + 0.5)); } p.postMessage({ n, skim: { text: path, pages: 1, look: "" } }); }); p.postMessage({ ready: true });`);

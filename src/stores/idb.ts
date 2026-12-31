@@ -1,5 +1,5 @@
 // What the browser remembers about a storage between visits. The same things the desktop app keeps in its database.
-import { type Found, pattern, words } from "../../shared/find.ts";
+import { type Answer, lookThrough, parse, type Left, Stopped, Tally } from "../../shared/find.ts";
 import type { Facts, GroupRow, Keeper, Row } from "../../shared/place.ts";
 import type { Skim } from "../../shared/skim.ts";
 import type { SkimKeeper } from "../../shared/skimmer.ts";
@@ -49,14 +49,23 @@ export class IdbKeeper implements Keeper, SkimKeeper {
   looks(ids: string[]): Promise<Look[]> {
     return new Promise((ok) => { const t = this.db.transaction("reads"), out: Look[] = []; for (const id of ids) { const r = t.objectStore("reads").get(id); r.onsuccess = () => { const v = r.result as Read | undefined; if (v) out.push({ id, pages: v.pages, look: v.look }); }; } t.oncomplete = () => ok(out); t.onerror = () => ok(out); });
   }
-  async find(q: string): Promise<Found[]> {
-    if (!words(q).length) return [];
-    const re = pattern(q), out: Found[] = [], look = (id: string, text: string) => { const n = text.match(re)?.length ?? 0; if (n) out.push({ id, n }); };
-    if (this.texts) { for (const [id, text] of this.texts) look(id, text); return out; }
-    const kept = new Map<string, string>();
-    this.size = 0;
-    await new Promise<void>((ok) => { const r = this.db.transaction("texts").objectStore("texts").openCursor(); r.onsuccess = () => { const c = r.result; if (!c) { ok(); return; } const { id, text } = c.value as { id: string; text: string }; look(id, text); this.size += text.length; if (this.size < AT_HAND) kept.set(id, text); c.continue(); }; r.onerror = () => ok(); });
-    if (this.size < AT_HAND) this.texts = kept;
-    return out;
+  async find(q: string, parts: Left[] = [], stop?: AbortSignal): Promise<Answer> {
+    this.texts ??= await this.atHand();
+    if (this.texts) return lookThrough(q, parts, this.texts, { stop: () => !!stop?.aborted });
+    // Too much to keep at hand. One after the other then, as they come from the disk.
+    const t = new Tally(parse(q), parts);
+    await this.each((id, text) => { t.take(id, text); return !stop?.aborted; });
+    if (stop?.aborted) throw new Stopped();
+    return t.done();
+  }
+  /** Goes through all texts, for as long as `fn` says to go on. */
+  private each(fn: (id: string, text: string) => boolean): Promise<void> {
+    return new Promise((ok, no) => { const r = this.db.transaction("texts").objectStore("texts").openCursor(); r.onsuccess = () => { const c = r.result, v = c?.value as { id: string; text: string } | undefined; if (!c || !v || !fn(v.id, v.text)) { ok(); return; } c.continue(); }; r.onerror = () => no(r.error); });
+  }
+  private async atHand(): Promise<Map<string, string> | null> {
+    if (this.size >= AT_HAND) return null;
+    const kept = new Map<string, string>(); this.size = 0;
+    await this.each((id, text) => { this.size += text.length; kept.set(id, text); return this.size < AT_HAND; });
+    return this.size < AT_HAND ? kept : null;
   }
 }

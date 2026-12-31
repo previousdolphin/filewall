@@ -1,6 +1,6 @@
 // Puts the cloud half of FileWall on your own Cloudflare account, or updates it. Safe to run again.
 //   npm run cloud              set up or update
-//   npm run cloud -- --new-key change the key (every device has to enter the new one)
+//   npm run cloud -- --new-key change the key (every device has to enter the new one, connected storages stay as they are)
 import { spawn, spawnSync } from "node:child_process";
 import { randomInt } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -25,17 +25,18 @@ if (made.status && !/already (exists|own)/i.test(said)) {
   stop(`Cloudflare couldn't make the storage:\n${said.trim()}`);
 }
 
-// 3. The key. It stays in .wall-key on this computer, which is never uploaded with the code.
-const keyFile = new URL(".wall-key", root), LETTERS = "abcdefghjkmnpqrstuvwxyz23456789";
-let key = existsSync(keyFile) && !process.argv.includes("--new-key") ? readFileSync(keyFile, "utf8").trim() : "";
-if (!key) {
-  key = Array.from({ length: 7 }, () => Array.from({ length: 4 }, () => LETTERS[randomInt(LETTERS.length)]).join("")).join("-");
-  writeFileSync(keyFile, `${key}\n`, { mode: 0o600 });
-}
+// 3. The keys. They stay in .wall-key and .lock-key on this computer, which are never uploaded with the code. The first
+// lets devices in and can be changed. The second only locks the passwords of connected storages, and stays.
+const keyFile = new URL(".wall-key", root), lockFile = new URL(".lock-key", root), LETTERS = "abcdefghjkmnpqrstuvwxyz23456789", fresh = process.argv.includes("--new-key");
+const kept = (file) => (existsSync(file) ? readFileSync(file, "utf8").trim() : ""), make = () => Array.from({ length: 7 }, () => Array.from({ length: 4 }, () => LETTERS[randomInt(LETTERS.length)]).join("")).join("-");
+const before = kept(keyFile), key = (!fresh && before) || make();
+// Until version 0.3 there was one key for both. If that one is changed right now, it goes on as the one that locks.
+const lockKey = kept(lockFile) || (fresh && before) || make();
+for (const [file, k] of [[lockFile, lockKey], [keyFile, key]]) if (kept(file) !== k) writeFileSync(file, `${k}\n`, { mode: 0o600 });
 
 // 4. Build and deploy.
 const box = mkdtempSync(join(tmpdir(), "wall-")), secrets = join(box, "secrets.json");
-writeFileSync(secrets, JSON.stringify({ WALL_KEY: key }), { mode: 0o600 });
+writeFileSync(secrets, JSON.stringify({ WALL_KEY: key, LOCK_KEY: lockKey }), { mode: 0o600 });
 let out = "";
 const code = await new Promise((done) => {
   const p = spawn(cli, ["cf", "deploy", "--secrets-file", secrets], { cwd: root, shell, stdio: ["inherit", "pipe", "pipe"] });

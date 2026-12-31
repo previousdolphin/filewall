@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, Menu, type MenuItemConstructorOptions, nativeImage, nativeTheme, net, powerMonitor, protocol, safeStorage, session, shell } from "electron";
 import { projectOf } from "../shared/bundles.ts";
 import { randomId, sha256 } from "../shared/disk.ts";
+import type { Left } from "../shared/find.ts";
 import { sameFiles, themes } from "../shared/insights.ts";
 import { plain } from "../shared/net.ts";
 import { message, type Place } from "../shared/place.ts";
@@ -20,9 +21,11 @@ import { connectTo, ways } from "./connect.ts";
 import { LocalDisk } from "./disk.ts";
 import { glimpse, stopGlimpses } from "./glimpse.ts";
 import { spots } from "./found.ts";
-import { HandOff } from "./handoff.ts";
+import { isRemote, remotes } from "./rclone.ts";
+import { HandOff, openHere } from "./handoff.ts";
+import { keepFile, readKept } from "./own.ts";
 import { mayLeave } from "./leave.ts";
-import { type StoreAt, Storages, type WallAt, within } from "./storages.ts";
+import { type StoreAt, Storages, stillThat, type Synced, type WallAt, within } from "./storages.ts";
 import { Sync } from "./sync.ts";
 
 const mac = process.platform === "darwin", win32 = process.platform === "win32";
@@ -39,18 +42,18 @@ protocol.registerSchemesAsPrivileged([{ scheme: "app", privileges: { standard: t
 
 // ── What the app remembers ──────────────────────────────────────────────────
 
-interface Settings { device: string; walls: WallAt[]; open: string | null; /** By storage. */ cloud: Record<string, { url: string; key: string }>; lastCloud: string | null; bounds: Electron.Rectangle | null; /** The ground of the look that is on, so the window opens in it. */ tone?: { board: string; dark: boolean }; agents?: Allowed; folder?: string | null; recent?: string[] }
+interface Settings { device: string; /** Who is at this computer, as other people in the same folders see it. */ person?: { id: string; name: string }; walls: WallAt[]; open: string | null; /** By storage. */ cloud: Record<string, Synced>; lastCloud: string | null; bounds: Electron.Rectangle | null; /** The ground of the look that is on, so the window opens in it. */ tone?: { board: string; dark: boolean }; agents?: Allowed; folder?: string | null; recent?: string[] }
 const settingsFile = () => path.join(app.getPath("userData"), "settings.json");
 let settings: Settings = { device: "", walls: [], open: null, cloud: {}, lastCloud: null, bounds: null };
 /** Version 0.1 knew only folders. */
 function upgrade(): void {
-  settings.device ||= randomId();
+  settings.device ||= randomId(); settings.person ??= { id: randomId(), name: "" };
   for (const root of [...(settings.recent ?? [])].reverse()) if (!settings.walls.some((w) => w.stores[0]?.where === root)) settings.walls.unshift({ id: randomId(), name: path.basename(root) || root, used: 0, stores: [{ kind: "folder", name: path.basename(root) || root, where: root, x: 0, y: 0 }] });
   if (settings.folder) settings.open ??= settings.walls.find((w) => w.stores[0]?.where === settings.folder)?.id ?? null;
   delete settings.recent; delete settings.folder;
 }
 let saving: Promise<void> = Promise.resolve();
-const remember = (): Promise<void> => (saving = saving.catch(() => {}).then(async () => { const f = settingsFile(); await fs.mkdir(path.dirname(f), { recursive: true }); await fs.writeFile(`${f}.tmp`, JSON.stringify(settings, null, 1), { mode: 0o600 }); await fs.rename(`${f}.tmp`, f); }));
+const remember = (): Promise<void> => (saving = saving.catch(() => {}).then(() => keepFile(settingsFile(), settings)));
 /** Keys are locked with the keychain of this computer. Without one they last until you quit. */
 const untilQuit = new Map<string, string>();
 const lock = (key: string) => { if (safeStorage.isEncryptionAvailable()) return safeStorage.encryptString(key).toString("base64"); const name = `until-quit:${randomId()}`; untilQuit.set(name, key); return name; };
@@ -63,12 +66,18 @@ const device = hostname().replace(/\.(local|lan|home)$/i, "").replace(/-/g, " ")
 const send = (e: unknown) => { if (win && !win.isDestroyed()) win.webContents.send("wall", e); };
 const nameOf = (w: WallAt) => (w.stores.length > 1 && w.name === w.stores[0]?.name ? `${w.name} and ${w.stores.length - 1} more` : w.name);
 const info = () => now && { id: now.wall.id, name: nameOf(now.wall), parts: now.parts(), ...now.hub.rows() };
-const cloudOf = (place: Place, at: StoreAt) => settings.cloud[place.id] ?? settings.cloud[at.where];
+const cloudOf = (place: Place, at: StoreAt): Synced | undefined => {
+  const c = settings.cloud[place.id] ?? settings.cloud[at.where];
+  if (!c || !stillThat(c, at.where, existsSync)) return undefined;
+  if (c.where !== at.where) { c.where = at.where; void remember(); }
+  return c;
+};
 
 // ── Agents ──────────────────────────────────────────────────────────────────
 
 /** An agent starts this same program with --mcp. That one has no window, and only passes things on. */
 const passing = process.argv.includes("--mcp");
+let seeking: AbortController | null = null;
 let agents: Agents | null = null, askSeq = 0, words: WebAssembly.Module | null = null;
 const asks = new Map<number, { ok: (v: unknown) => void; no: (e: Error) => void }>();
 /** Asks the window something on behalf of an agent. */
@@ -84,7 +93,7 @@ function askWindow(what: string, by: string, data: unknown, ms = 15_000): Promis
 }
 function startAgents(): void {
   agents = new Agents({
-    data: app.getPath("userData"), hub: () => now?.hub ?? null, proposals: () => now?.proposals ?? null, find: (q) => now?.find(q) ?? [], ask: askWindow, changed: () => send({ type: "agents" }), did: (by, say, n, can) => send({ type: "did", by, say, n, can }),
+    data: app.getPath("userData"), hub: () => now?.hub ?? null, proposals: () => now?.proposals ?? null, find: (q, parts) => now?.find(q, parts) ?? [], ask: askWindow, changed: () => send({ type: "agents" }), did: (by, say, n, can) => send({ type: "did", by, say, n, can }),
     words: (id) => { for (const o of now?.open.values() ?? []) if (o.place.docs.has(id)) return o.keeper.skimOf(id)?.text; return undefined; },
     word: (bytes) => { words ??= new WebAssembly.Module(readFileSync(path.join(import.meta.dirname, "read.wasm"))); return readWord(words, bytes); },
   }, settings.agents);
@@ -107,7 +116,7 @@ async function openWall(wall: WallAt, quiet = false): Promise<void> {
   settings.open = wall.id;
   settings.walls = settings.walls.sort((a, b) => b.used - a.used).slice(0, 30);
   const next: Storages = (now = new Storages(wall, {
-    device, deviceId: settings.device, data: app.getPath("userData"), reader: path.join(import.meta.dirname, "reader.mjs"), trash: (f) => shell.trashItem(f), unlock,
+    device, deviceId: settings.device, who: () => settings.person!, twin: (id) => { settings.device = id; void remember(); }, data: app.getPath("userData"), reader: path.join(import.meta.dirname, "reader.mjs"), looker: path.join(import.meta.dirname, "looker.mjs"), trash: (f) => shell.trashItem(f), unlock,
     cloud: (place, at) => { const c = cloudOf(place, at); return c ? { url: c.url, key: unlock(c.key) } : null; }, changed: () => void remember(),
     // What an older wall still has to say doesn't concern the one that is open now.
     tell: (e) => { if (now === next) send(e.type === "parts" ? { type: "parts", parts: next.parts(), name: nameOf(wall) } : e); },
@@ -138,10 +147,10 @@ async function put(at: StoreAt, add: boolean): Promise<void> {
 }
 async function shut(): Promise<void> { const was = now; writable = false; await lent?.close(); lent = null; now = null; await was?.close(); }
 
-/** "wall.me.workers.dev" and "https://wall.me.workers.dev/#abc" both work. Keys never travel unencrypted. */
+/** "wall.example.com" and "https://wall.example.com/#abc" both work. Keys never travel unencrypted. */
 function cloudUrl(typed: string): string {
   const u = new URL(/^https?:\/\//i.test(typed.trim()) ? typed.trim() : `https://${typed.trim()}`), here = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname);
-  if (u.protocol !== "https:" && !here) throw new Error("The address has to start with https.");
+  if (u.protocol !== "https:" && !here) throw new Error("The address has to start with https, or your key would travel in the open.");
   return u.origin;
 }
 
@@ -153,6 +162,7 @@ const hub = () => need().hub;
 const fileOf = (id: string) => { const p = hub().of(id), d = p?.docs.get(id); if (!p || !d) throw new Error("That document isn't on the wall any more."); const disk = p.disk.inner; if (!(disk instanceof LocalDisk)) throw new Error("That file isn't on this computer."); return disk.abs(projectOf(d.path) ?? d.path); };
 /** Folders the window was told about. It can't ask for any others without the person picking them. */
 let offered = new Set<string>();
+const spotAt = (at: string, name: string): StoreAt => ({ ...(isRemote(at) ? { kind: "server", where: at, x: null, y: null } : folderAt(at)), name: String(name).slice(0, 80) }) as StoreAt;
 /** The cloud that was last listed, so that a wall can be brought down from it. */
 let asked: { url: string; key: string } | null = null;
 const listRecent = () => settings.walls.filter((w) => w.id !== now?.wall.id && w.stores.length).map((w) => ({ id: w.id, name: nameOf(w), where: w.stores.map((s) => (s.kind === "folder" ? s.where.replace(homedir(), "~") : s.where)).join(", "), there: w.stores.some((s) => s.kind !== "folder" || existsSync(s.where)) }));
@@ -178,7 +188,9 @@ const calls: Record<string, (...a: never[]) => unknown> = {
   versions: (id: string) => hub().versions(id),
   readVersion: (id: string, hash: string) => hub().readVersion(id, hash),
   confirmVanished: (part: string) => need().open.get(part)?.place.confirmVanished(),
-  find: (q: string) => need().find(q),
+  // The window asks one thing at a time. A new question takes the place of the last one.
+  find: (q: string, parts: Left[]) => { seeking?.abort(); seeking = new AbortController(); return need().find(q, parts, seeking.signal); },
+  stopFind: () => seeking?.abort(),
   same: async () => (await sameFiles(hub().places.flatMap((p) => p.live()), async (d) => sha256((await hub().read(d.id)).bytes), 300e6)).sets,
   themes: () => { const w = need(); return themes([...w.open.values()].flatMap((o) => o.keeper.terms()), hub().places.reduce((n, p) => n + p.docs.size, 0)); },
   looks: (ids: string[]) => need().looks(ids),
@@ -193,12 +205,12 @@ const calls: Record<string, (...a: never[]) => unknown> = {
   syncNow: () => { for (const o of now?.open.values() ?? []) o.sync?.kick(); },
 
   recent: listRecent,
-  spots: async () => { const list = await spots({ documents: app.getPath("documents"), desktop: app.getPath("desktop"), downloads: app.getPath("downloads"), pictures: app.getPath("pictures") }); offered = new Set(list.map((s) => s.path)); return list; },
+  spots: async () => { const list = (await Promise.all([spots({ documents: app.getPath("documents"), desktop: app.getPath("desktop"), downloads: app.getPath("downloads"), pictures: app.getPath("pictures") }), remotes()])).flat(); offered = new Set(list.map((s) => s.path)); return list; },
   chooseFolder: async (add = false) => { const root = await pickFolder(add ? "Pick a folder to put on this wall as well" : "Pick a folder for the wall", add ? "Add" : "Open"); if (root) await put(folderAt(root), add); return !!root; },
-  openSpot: async (root: string, name: string, add: boolean) => { if (!offered.has(root) || !existsSync(root) || !statSync(root).isDirectory()) throw new Error("That folder isn't there any more."); await put({ ...folderAt(root), name: String(name).slice(0, 80) }, add); },
+  openSpot: async (root: string, name: string, add: boolean) => { if (!offered.has(root) || (!isRemote(root) && (!existsSync(root) || !statSync(root).isDirectory()))) throw new Error("That folder isn't there any more."); await put(spotAt(root, name), add); },
   openMany: async (list: { path: string; name: string }[]) => {
     // A folder inside another one that was ticked is there already.
-    const real = list.filter((s) => offered.has(s.path) && existsSync(s.path)), at = real.filter((s, i) => !real.some((o, j) => i !== j && within(s.path, o.path) === "in" && (within(o.path, s.path) !== "in" || j < i))).map((s): StoreAt => ({ ...folderAt(s.path), name: String(s.name).slice(0, 80) }));
+    const real = list.filter((s) => offered.has(s.path) && (isRemote(s.path) || existsSync(s.path))), at = real.filter((s, i) => !real.some((o, j) => i !== j && within(s.path, o.path) === "in" && (within(o.path, s.path) !== "in" || j < i))).map((s) => spotAt(s.path, s.name));
     if (!at.length) throw new Error("Those folders aren't there any more.");
     if (at.length === 1) await put(at[0]!, false); else await openWall({ id: randomId(), name: at[0]!.name, stores: at, used: 0 });
   },
@@ -218,7 +230,6 @@ const calls: Record<string, (...a: never[]) => unknown> = {
     } catch (e) { const m = /Invalid URL/.test(message(e)) ? "that isn't an address" : plain(e); return { error: `That didn't work: ${m}.` }; }
   },
   dropStorage: async (id: string) => { await orStay(); await need().remove(id); await remember(); if (!need().wall.stores.length) { settings.open = null; await shut(); await remember(); send({ type: "wall", wall: null }); } },
-  nameWall: async (name: string) => { const w = need().wall; w.name = String(name).trim().slice(0, 80) || w.name; await remember(); win?.setTitle(nameOf(w)); send({ type: "parts", parts: need().parts(), name: nameOf(w) }); },
   openRecent: async (id: string) => { const w = settings.walls.find((q) => q.id === id); if (w) await openWall(w); },
   openSample: async () => {
     const from = path.join(app.getAppPath(), "sample"), to = path.join(app.getPath("documents"), "Sample wall");
@@ -229,8 +240,10 @@ const calls: Record<string, (...a: never[]) => unknown> = {
   openOutside: async (id: string) => {
     const p = hub().of(id), d = p?.docs.get(id), inner = p?.disk.inner;
     if (d && inner instanceof LocalDisk) await inner.here(projectOf(d.path) ?? d.path); // a link could lead to something else than what the wall shows
-    const wrong = await shell.openPath(inner instanceof LocalDisk ? fileOf(id) : await lent!.open(id));
-    if (wrong) throw new Error(wrong);
+    await openHere(inner instanceof LocalDisk ? fileOf(id) : await lent!.open(id), {
+      ask: async (message, detail) => (await dialog.showMessageBox(win!, { type: "question", message, detail, buttons: ["Show It", "Open It"], defaultId: 0, cancelId: 0, noLink: true })).response === 1,
+      open: (f) => shell.openPath(f), show: (f) => shell.showItemInFolder(f),
+    });
   },
 
   cloudKnown: () => (settings.lastCloud ? { url: settings.lastCloud } : null),
@@ -244,7 +257,7 @@ const calls: Record<string, (...a: never[]) => unknown> = {
     let url: string;
     try { url = cloudUrl(typed); await Sync.walls(url, key.trim()); } catch (e) { return { error: cloudWrong(e) }; }
     settings.lastCloud = url;
-    for (const id of part ? [part] : w.open.keys()) { settings.cloud[id] = { url, key: lock(key.trim()) }; w.startSync(id, key.trim()); }
+    for (const id of part ? [part] : w.open.keys()) { const o = w.open.get(id), where = o?.at.where; settings.cloud[o?.place.unsure && where ? where : id] = { url, key: lock(key.trim()), where }; w.startSync(id, key.trim()); }
     await remember();
     return {};
   },
@@ -257,7 +270,7 @@ const calls: Record<string, (...a: never[]) => unknown> = {
     if ((await fs.readdir(root)).some((n) => !n.startsWith("."))) return { error: "That folder already has files in it. Pick an empty one, or make a new one." };
     const { url, key } = asked, at: StoreAt = { ...folderAt(root), name: String(name).slice(0, 200), x: 0, y: 0 };
     asked = null;
-    settings.cloud[id] = { url, key: lock(key) }; settings.lastCloud = url;
+    settings.cloud[id] = { url, key: lock(key), where: at.where }; settings.lastCloud = url;
     await openWall({ id: randomId(), name: at.name, stores: [], used: 0 }, true);
     await now!.add(at, { id, name: at.name }); writable = true;
     now!.startSync(id, key);
@@ -269,6 +282,10 @@ const calls: Record<string, (...a: never[]) => unknown> = {
   setAgents: async (to: Partial<Allowed>) => { await agents!.set(to); settings.agents = agents!.allowed; await remember(); },
   connectAgent: (which: string) => connectTo(String(which), program),
   undoAgent: (n: number) => agents!.undo(Number(n)),
+  me: () => settings.person?.name ?? "",
+  callMe: async (name: string) => { settings.person!.name = String(name).trim().slice(0, 60); await remember(); },
+  settle: (part: string, who: string | null) => need().open.get(String(part))?.place.settle(who === null ? null : String(who)),
+  mayChange: (id: string) => need().hub.of(String(id))?.mayChange(String(id)) ?? true,
   suggestions: () => ({ list: now?.proposals.list() ?? [], late: now?.proposals.late() ?? 0 }),
   suggestion: (id: string) => now!.proposals.show(String(id)),
   answerSuggestion: (id: string, yes: boolean, which?: number[], sure?: boolean) => agents!.answer(String(id), yes === true, Array.isArray(which) ? which.map(Number) : undefined, sure === true),
@@ -302,7 +319,7 @@ function menu(): void {
       say("Cloud…", "cloud"), line, { role: mac ? "close" : "quit" },
     ] },
     { label: "Edit", submenu: [say("Undo", "undo", "CmdOrCtrl+Z"), say("Redo", "redo", mac ? "Shift+Cmd+Z" : "Ctrl+Y"), line, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }, line, say("Find on Every Page", "find", "CmdOrCtrl+F"), say("Group", "group", "CmdOrCtrl+G")] },
-    { label: "View", submenu: [say("Whole Wall", "whole", "CmdOrCtrl+0"), say("Actual Size", "actual", "CmdOrCtrl+1"), say("Zoom In", "in", "CmdOrCtrl+="), say("Zoom Out", "out", "CmdOrCtrl+-"), say("Zoom to an Area", "area"), line, say("Look…", "look"), say("Agents…", "agents"), line, { role: "togglefullscreen" }, ...(app.isPackaged ? [] : [{ role: "toggleDevTools" as const }, { role: "reload" as const }])] },
+    { label: "View", submenu: [say("Wall or List", "list", "CmdOrCtrl+L"), line, say("Whole Wall", "whole", "CmdOrCtrl+0"), say("Actual Size", "actual", "CmdOrCtrl+1"), say("Zoom In", "in", "CmdOrCtrl+="), say("Zoom Out", "out", "CmdOrCtrl+-"), say("Zoom to an Area", "area"), line, say("Look…", "look"), say("Agents…", "agents"), line, { role: "togglefullscreen" }, ...(app.isPackaged ? [] : [{ role: "toggleDevTools" as const }, { role: "reload" as const }])] },
     ...(mac ? [{ role: "windowMenu" as const }] : []),
     { role: "help", submenu: [say("Shortcuts", "help")] },
   ]));
@@ -375,7 +392,8 @@ else {
   app.on("window-all-closed", () => app.quit());
   app.on("before-quit", (e) => { if (!quitting && win) { e.preventDefault(); void finish(); } });
   void app.whenReady().then(() => {
-    try { settings = { ...settings, ...(JSON.parse(readFileSync(settingsFile(), "utf8")) as Settings) }; } catch { /* first run */ }
+    try { settings = { ...settings, ...readKept<Settings>(settingsFile()) }; }
+    catch (e) { dialog.showErrorBox("FileWall can't read what it remembers", `${message(e)}\n\nNothing was changed. The file is ${settingsFile()}`); quitting = true; app.exit(1); return; }
     upgrade();
     powerMonitor.on("on-battery", () => { if (now) now.readers.careful = true; }); powerMonitor.on("on-ac", () => { if (now) now.readers.careful = false; });
     protocol.handle("app", async (req) => {

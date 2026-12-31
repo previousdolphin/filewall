@@ -45,7 +45,7 @@ function Offer({ wall, l, first }: { wall: Wall; l: Listed; first: boolean }) {
       {!open ? <button type="button" className="link" onClick={() => setOpen(true)}>Show what changes</button> : !w ? <p className="by">Reading the file</p> : (
         <ul className={many ? "parts" : ""}>
           {waiting.map((o) => {
-            const moves = o.do === "move", aside = moves && /→ {2}Set aside\//.test(o.lines[0] ?? "");
+            const moves = o.do === "move", aside = moves && /→ {2}(.*\/)?Set aside\/[^/]*$/.test(o.lines[0] ?? "");
             return (
               <li key={o.n}>
                 {many && <input type="checkbox" aria-label={o.title} disabled={busy || !fits(o)} checked={fits(o) && !not.has(o.n)} onChange={() => setNot((s) => { const n = new Set(s); if (!n.delete(o.n)) n.add(o.n); return n; })} />}

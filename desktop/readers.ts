@@ -39,7 +39,7 @@ export class Readers {
   }
   private hire() {
     const h: Readers["hands"][number] = { worker: new Worker(this.file, { resourceLimits: { maxOldGenerationSizeMb: this.memory } }), busy: null, timer: null };
-    h.worker.on("message", (m: { skim?: Skim; ready?: true }) => { if (m.ready) { this.worked = true; return; } const w = h.busy; h.busy = null; this.worked = true; if (h.timer) clearTimeout(h.timer); h.timer = setTimeout(() => this.fire(h), IDLE); h.timer.unref(); w?.done(m.skim ?? null); this.next(); });
+    h.worker.on("message", (m: { skim?: Skim; ready?: true; away?: true }) => { if (m.ready) { this.worked = true; return; } const w = h.busy; h.busy = null; this.worked = true; if (h.timer) clearTimeout(h.timer); h.timer = setTimeout(() => this.fire(h), IDLE); h.timer.unref(); w?.done(m.away ? undefined : m.skim ?? null); this.next(); });
     h.worker.on("error", () => { if (!this.worked && ++this.broken > 3) { this.stop(); h.busy?.done(undefined); return; } this.fire(h); });
     h.worker.unref();
     this.hands.push(h);

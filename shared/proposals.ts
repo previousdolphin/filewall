@@ -1,7 +1,8 @@
 // Changes that somebody suggests, an agent or a person. Nothing happens to a document until a person says yes.
 //
-// A suggestion is one small file in the drawer of the storage it is about. It is named after its own contents, written
-// once and never changed. Every answer is a file of its own. So any number of computers can share the folder, in any
+// A suggestion is one small file in the drawer of the folder it is about. If it is about several folders it is a set of
+// files, one in each, and whoever can't open one of the folders sees the rest. It quotes from the documents, so it has
+// to have the same readers. Each file is named after its own contents, written once and never changed. Every answer is a file of its own. So any number of computers can share the folder, in any
 // order and with any delay: putting them together means having all of them. A file that arrived halfway doesn't match
 // its name, and the copy a sync service makes of two versions has a name that doesn't fit. Both are passed over.
 //
@@ -9,7 +10,8 @@
 // clicked changes a document.
 import { sha256 } from "./disk.ts";
 import type { Hub } from "./hub.ts";
-import { baseOf, canEdit, cleanPath, extOf, isId, isPath, kindOf, titleOf } from "./paths.ts";
+import { homeOf } from "./bundles.ts";
+import { baseOf, canEdit, cleanPath, dirOf, extOf, isId, isPath, kindOf, titleOf } from "./paths.ts";
 import { few } from "./pieces.ts";
 import { inTurn, type Place } from "./place.ts";
 import { readText } from "./text.ts";
@@ -22,7 +24,7 @@ export type Op =
   | { do: "edit"; doc: string; path: string; base: string; after: string; edits: Edit[] }
   | { do: "move"; doc: string; path: string; to: string; size?: number; /** Empty if nobody had read it yet. */ hash?: string }
   | { do: "create"; path: string; text: string };
-export interface Proposal { format: 1; by: string; agent: boolean; device: string; /** The id of that device. Only there can the id of a document be taken at its word. */ from: string; at: number; /** Makes two that say the same two different ones. */ salt: string; say: string; ops: Op[] }
+export interface Proposal { format: 1; by: string; agent: boolean; device: string; /** The id of that device. Only there can the id of a document be taken at its word. */ from: string; at: number; /** Makes two that say the same two different ones. */ salt: string; say: string; ops: Op[]; /** The set it belongs to, the number of its first part in there, and how many parts there are. */ set?: { id: string; first: number; of: number } }
 
 export type Said = "yes" | "no" | "undone";
 /** What was really done, which is what taking it back needs. */
@@ -32,7 +34,7 @@ interface Answer { said: Said; at: number; device: string; ops: Map<number, Did>
 export type State = "ready" | "changed" | "misfit" | "already" | Said;
 /** One part of a suggestion, the way a person sees it. `lines` begin with "+ ", "- " or neither. */
 export interface Shown { n: number; do: Op["do"]; doc?: string; title: string; path: string; state: State; why?: string; /** It fits, but it would fit a second time as well. So it could be in there already, in other words. */ unsure?: boolean; lines: string[] }
-export interface Listed { id: string; part: string; by: string; agent: boolean; device: string; at: number; say: string; docs: string[]; parts: number; open: number; yes: number; no: number; undone: number }
+export interface Listed { id: string; part: string; by: string; agent: boolean; device: string; at: number; say: string; docs: string[]; parts: number; open: number; yes: number; no: number; undone: number; /** Parts about documents that can't be opened here, or that haven't arrived. */ hidden: number }
 
 const DIR = "proposals", FORMAT = 1, OPS = 1000, LARGEST = 8_000_000, TEXT = 5_000_000, DAY = 86_400_000;
 /** Open ones in one storage. An agent that has lost its way shouldn't bury the rest. */
@@ -67,7 +69,12 @@ export function sound(v: unknown): Proposal | null {
       ops.push({ do: "create", path, text: o.text });
     } else return null;
   }
-  return { format: FORMAT, by: short(v.by, 60) || "Somebody", agent: v.agent === true, device: short(v.device, 60), from: isId(v.from) ? v.from : "", at: Math.min(v.at, Date.now() + DAY), salt: short(v.salt, 64), say: short(v.say, 400), ops };
+  return { format: FORMAT, by: short(v.by, 60) || "Somebody", agent: v.agent === true, device: short(v.device, 60), from: isId(v.from) ? v.from : "", at: Math.min(v.at, Date.now() + DAY), salt: short(v.salt, 64), say: short(v.say, 400), ops, ...soundSet(v.set, ops.length) };
+}
+function soundSet(v: unknown, many: number): Pick<Proposal, "set"> {
+  if (!isObject(v) || !HASH.test(String(v.id)) || !Number.isSafeInteger(v.first) || !Number.isSafeInteger(v.of)) return {};
+  const { id, first, of } = v as { id: string; first: number; of: number };
+  return first >= 0 && first + many <= of && of <= OPS ? { set: { id, first, of } } : {};
 }
 
 function soundDid(v: unknown): Did {
@@ -124,7 +131,11 @@ export function differ(a: string[], b: string[]): [number, number, number, numbe
   return out;
 }
 
-interface Kept { id: string; part: string; p: Proposal; answers: Map<string, Answer> }
+/** One file, and the answers beside it. */
+interface Kept { id: string; part: string; /** The folder whose drawer it is in. */ at: string; p: Proposal; answers: Map<string, Answer> }
+/** A suggestion the way a person sees it, put together from its files. */
+interface Whole { id: string; part: string; p: Proposal; ops: Map<number, Op>; of: number; files: Kept[] }
+const firstOf = (k: Kept): number => k.p.set?.first ?? 0;
 
 /** All suggestions on a wall, from every storage on it. */
 export class Proposals {
@@ -137,6 +148,8 @@ export class Proposals {
   private poor = new Map<string, string>();
   private tail: Promise<unknown> = Promise.resolve();
 
+  /** This device has another id from now on. */
+  call(id: string): void { this.deviceId = id; }
   constructor(hub: Hub, o: { device: string; deviceId: string; changed: () => void }) { this.hub = hub; this.device = o.device; this.deviceId = o.deviceId; this.changed = o.changed; }
 
   /** One thing at a time, so that two clicks can't do the same change twice. */
@@ -148,38 +161,61 @@ export class Proposals {
   private async lookNow(part: string): Promise<void> {
     const place = this.place(part);
     if (!place) return;
-    const names = await place.disk.notes.list(DIR).catch(() => null);
-    if (!names) return;
-    const late = names.filter((n) => ICLOUD.test(n.name)).length;
-    let news = this.arriving.get(part) !== late && (late > 0 || this.arriving.has(part));
+    let news = false, late = 0;
+    await few([...place.asking], async (at) => {
+      const names = await place.disk.notes.list(DIR, at).catch(() => null);
+      if (!names?.length) return;
+      late += names.filter((n) => ICLOUD.test(n.name)).length;
+      const read = async (name: string) => { const b = await place.disk.notes.read(`${DIR}/${name}`, at).catch(() => null); return b; }, spot = (n: { name: string }) => `${part}/${at}/${n.name}`, skip = (n: { name: string; stamp: string; size: number }) => n.size > LARGEST || this.poor.get(spot(n)) === n.stamp;
+      await few(names, async (n) => {
+        const id = NAME.exec(n.name)?.[1], have = id && this.all.get(id);
+        if (have && have.part === part) have.at = at; // the folder may have been moved
+        if (!id || have || skip(n)) return;
+        const b = await read(n.name);
+        let p: Proposal | null = null;
+        try { if (b && (await sha256(b)) === id) p = sound(JSON.parse(dec.decode(b))); } catch { /* not a suggestion */ }
+        if (p) { this.all.set(id, { id, part, at, p, answers: new Map() }); news = true; } else this.poor.set(spot(n), n.stamp);
+      });
+      await few(names, async (n) => {
+        const [, id, said, when] = ANSWER.exec(n.name) ?? [], k = id ? this.all.get(id) : undefined;
+        if (!k || k.part !== part || k.answers.has(n.name) || skip(n)) return;
+        try {
+          const v = JSON.parse(dec.decode((await read(n.name))!)) as { ops?: unknown; device?: unknown; takes?: unknown };
+          if (!isObject(v.ops)) throw new Error("no answer");
+          k.answers.set(n.name, { said: said as Said, at: Math.min(parseInt(when!, 36), Date.now() + DAY), device: short(v.device, 60), takes: Array.isArray(v.takes) ? v.takes.filter((t) => typeof t === "string" && ANSWER.test(t)).slice(0, OPS) : [], ops: new Map(Object.entries(v.ops).filter(([i]) => /^\d{1,4}$/.test(i) && +i < k.p.ops.length).map(([i, d]) => [+i, soundDid(d)])) });
+          news = true;
+        } catch { this.poor.set(spot(n), n.stamp); }
+      });
+    });
+    if (this.arriving.get(part) !== late && (late > 0 || this.arriving.has(part))) news = true;
     this.arriving.set(part, late);
-    const read = async (name: string) => { const b = await place.disk.notes.read(`${DIR}/${name}`).catch(() => null); return b && b.length <= LARGEST ? b : null; }, skip = (n: { name: string; stamp: string }) => this.poor.get(`${part}/${n.name}`) === n.stamp;
-    await few(names, async (n) => {
-      const id = NAME.exec(n.name)?.[1];
-      if (!id || this.all.has(id) || skip(n)) return;
-      const b = await read(n.name);
-      let p: Proposal | null = null;
-      try { if (b && (await sha256(b)) === id) p = sound(JSON.parse(dec.decode(b))); } catch { /* not a suggestion */ }
-      if (p) { this.all.set(id, { id, part, p, answers: new Map() }); news = true; } else this.poor.set(`${part}/${n.name}`, n.stamp);
-    });
-    await few(names, async (n) => {
-      const [, id, said, at] = ANSWER.exec(n.name) ?? [], k = id ? this.all.get(id) : undefined;
-      if (!k || k.part !== part || k.answers.has(n.name) || skip(n)) return;
-      try {
-        const v = JSON.parse(dec.decode((await read(n.name))!)) as { ops?: unknown; device?: unknown; takes?: unknown };
-        if (!isObject(v.ops)) throw new Error("no answer");
-        k.answers.set(n.name, { said: said as Said, at: Math.min(parseInt(at!, 36), Date.now() + DAY), device: short(v.device, 60), takes: Array.isArray(v.takes) ? v.takes.filter((t) => typeof t === "string" && ANSWER.test(t)).slice(0, OPS) : [], ops: new Map(Object.entries(v.ops).filter(([i]) => /^\d{1,4}$/.test(i) && +i < k.p.ops.length).map(([i, d]) => [+i, soundDid(d)])) });
-        news = true;
-      } catch { this.poor.set(`${part}/${n.name}`, n.stamp); }
-    });
     if (news) this.changed();
   }
+
+  /**
+   * The files that make up one suggestion. Which part has which number is settled by the file that was here first, so
+   * nothing that arrives later can put something else in the place of what a person is looking at.
+   */
+  private wholes(): Whole[] {
+    const out = new Map<string, Whole>();
+    for (const k of this.all.values()) {
+      const { set, ops, salt: _, ...who } = k.p, key = set ? JSON.stringify([k.part, set.id, set.of, who]) : k.id, first = firstOf(k);
+      const w = out.get(key) ?? out.set(key, { id: set?.id ?? k.id, part: k.part, p: k.p, ops: new Map(), of: set?.of ?? ops.length, files: [] }).get(key)!;
+      if (ops.some((_o, i) => w.ops.has(first + i))) continue;
+      ops.forEach((o, i) => w.ops.set(first + i, o));
+      w.files.push(k);
+    }
+    for (const w of out.values()) if (w.files.length > 1) w.ops = new Map([...w.ops].sort((a, b) => a[0] - b[0]));
+    return [...out.values()];
+  }
+  private fileOf(w: Whole, n: number): Kept { return w.files.find((k) => n >= firstOf(k) && n < firstOf(k) + k.p.ops.length)!; }
 
   /**
    * What was said about one part. Yes weighs more than no, because after a yes the file has changed. A yes counts until
    * an answer takes back that very one. No clock decides anything, since any of them can be wrong.
    */
-  private saidOf(k: Kept, n: number): Said | null {
+  private saidOf(w: Whole, at: number): Said | null {
+    const k = this.fileOf(w, at), n = at - firstOf(k);
     const back = new Set<string>();
     let undone = false, no = false;
     for (const a of k.answers.values()) if (a.ops.has(n)) { if (a.said === "undone") { undone = true; for (const t of a.takes) back.add(t); } else if (a.said === "no") no = true; }
@@ -189,33 +225,46 @@ export class Proposals {
   /** Suggestions that a sync service has announced and not brought yet. */
   late(): number { let n = 0; for (const [part, k] of this.arriving) if (this.hub.held.has(part)) n += k; return n; }
   private arriving = new Map<string, number>();
-  private sums(k: Kept) { const n = { open: 0, yes: 0, no: 0, undone: 0 }; for (const i of k.p.ops.keys()) n[this.saidOf(k, i) ?? "open"]++; return n; }
-  private openOf(k: Kept): number[] { return k.p.ops.flatMap((_, n) => (this.saidOf(k, n) ? [] : [n])); }
+  private sums(k: Whole) { const n = { open: 0, yes: 0, no: 0, undone: 0 }; for (const i of k.ops.keys()) n[this.saidOf(k, i) ?? "open"]++; return n; }
+  private openOf(k: Whole): number[] { return [...k.ops.keys()].filter((n) => !this.saidOf(k, n)); }
   /** An id, or the beginning of one. */
-  private get(id: string): Kept {
-    const k = this.all.get(id) ?? (/^[0-9a-f]{8,63}$/.test(id) ? [...this.all.values()].filter((q) => q.id.startsWith(id)) : []), one = Array.isArray(k) ? (k.length === 1 ? k[0] : undefined) : k;
+  private get(id: string): Whole {
+    const k = /^[0-9a-f]{8,64}$/.test(id) ? this.wholes().filter((q) => q.id.startsWith(id)) : [], one = k.length === 1 ? k[0] : undefined;
     if (!one || !this.place(one.part)) throw new Error("There is no suggestion with that number any more.");
     return one;
   }
 
   /** Newest first. The ones that are settled come along if they are asked for. */
   list(settled = false): Listed[] {
-    return [...this.all.values()].filter((k) => this.hub.held.has(k.part)).map((k) => ({ id: k.id, part: k.part, by: k.p.by, agent: k.p.agent, device: k.p.device, at: k.p.at, say: k.p.say, docs: [...new Set(k.p.ops.flatMap((o) => ("doc" in o ? [o.doc] : [])))], parts: k.p.ops.length, ...this.sums(k) })).filter((l) => settled || l.open).sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : 1));
+    return this.wholes().filter((k) => this.hub.held.has(k.part)).map((k) => ({ id: k.id, part: k.part, by: k.p.by, agent: k.p.agent, device: k.p.device, at: k.p.at, say: k.p.say, docs: [...new Set([...k.ops.values()].flatMap((o) => ("doc" in o ? [o.doc] : [])))], parts: k.ops.size, hidden: k.of - k.ops.size, ...this.sums(k) })).filter((l) => settled || l.open).sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : 1));
   }
   /** Where the documents it is about are, or were. */
-  pathsOf(id: string): string[] { const k = this.get(id), place = this.place(k.part)!; return k.p.ops.flatMap((o) => [o.path, ...(o.do === "move" ? [o.to] : []), ...("doc" in o ? [place.docs.get(o.doc)?.path ?? o.path] : [])]); }
+  pathsOf(id: string): string[] { const k = this.get(id), place = this.place(k.part)!; return [...k.ops.values()].flatMap((o) => [o.path, ...(o.do === "move" ? [o.to] : []), ...("doc" in o ? [place.docs.get(o.doc)?.path ?? o.path] : [])]); }
 
   async make(part: string, by: string, agent: boolean, say: string, ops: Op[]): Promise<string> {
     return this.run(async () => {
-      const place = this.place(part), p = sound({ format: FORMAT, by, agent, device: this.device, from: this.deviceId, at: Date.now(), salt: crypto.randomUUID(), say, ops });
-      if (!place || !p) throw new Error("That can't be suggested.");
+      const place = this.place(part);
+      if (!place || !ops.length || ops.length > OPS) throw new Error("That can't be suggested.");
+      // Each part goes where its document is. A file that is new goes where the folder is that it will be in.
+      const by_ = new Map<string, Op[]>(), nearest = (dir: string): string => (!dir || place.knows(dir) ? dir : nearest(dirOf(dir)));
+      for (const o of ops) { const at = o.do === "create" ? nearest(homeOf(o.path)) : homeOf(place.docs.get(o.doc)?.path ?? o.path); (by_.get(at) ?? by_.set(at, []).get(at)!).push(o); }
+      const set = by_.size > 1 ? await sha256(enc.encode(crypto.randomUUID())) : "", when = Date.now(), files: { k: Kept; bytes: Uint8Array }[] = [];
+      let first = 0;
+      for (const [at, own] of by_) {
+        const p = sound({ format: FORMAT, by, agent, device: this.device, from: this.deviceId, at: when, salt: crypto.randomUUID(), say, ops: own, ...(set ? { set: { id: set, first, of: ops.length } } : {}) });
+        if (!p) throw new Error("That can't be suggested.");
+        const bytes = enc.encode(JSON.stringify(p));
+        if (bytes.length > LARGEST) throw new Error("That is too much for one suggestion.");
+        files.push({ k: { id: await sha256(bytes), part, at, p, answers: new Map() }, bytes });
+        first += own.length;
+      }
       if (this.list().filter((l) => l.part === part).length >= MOST_OPEN) throw new Error(`${MOST_OPEN} suggestions are waiting already. Somebody has to look at those first.`);
-      const bytes = enc.encode(JSON.stringify(p)), id = await sha256(bytes);
-      if (bytes.length > LARGEST) throw new Error("That is too much for one suggestion.");
-      await place.disk.notes.write(`${DIR}/${id}.json`, bytes);
-      this.all.set(id, { id, part, p, answers: new Map() });
+      const done: Kept[] = [];
+      try { for (const { k, bytes } of files) { await place.disk.notes.write(`${DIR}/${k.id}.json`, bytes, k.at); done.push(k); } }
+      catch (e) { for (const k of done) await place.disk.notes.remove(`${DIR}/${k.id}.json`, k.at).catch(() => {}); throw e; } // all of it or nothing
+      for (const { k } of files) { this.all.set(k.id, k); place.drawers.add(k.at); }
       this.changed();
-      return id;
+      return set || files[0]!.k.id;
     });
   }
 
@@ -223,21 +272,21 @@ export class Proposals {
    * The document it is about, or nothing if that isn't certain. Another computer may know a file by another id, and a
    * file of that name may be a new one. Where the two disagree, only the contents can tell.
    */
-  private async find(k: Kept, o: Extract<Op, { doc: string }>): Promise<Doc | undefined> {
+  private async find(k: Whole, o: Extract<Op, { doc: string }>): Promise<Doc | undefined> {
     const place = this.place(k.part)!, byId = place.docs.get(o.doc), byPath = place.at(o.path);
     if (byId && (byId === byPath || k.p.from === this.deviceId)) return byId;
     const hash = o.do === "edit" ? o.base : o.hash;
     for (const d of [byId, byPath]) if (d && hash && !(o.do === "move" && o.size !== undefined && d.size !== o.size) && (d.hash || (await place.read(d.id).then(({ bytes }) => sha256(bytes), () => ""))) === hash) return d;
     return undefined;
   }
-  private taken(k: Kept, path: string, but: Set<string>): boolean { const d = this.place(k.part)!.at(path, true); return !!d && !but.has(d.id); }
+  private taken(k: Whole, path: string, but: Set<string>): boolean { const d = this.place(k.part)!.at(path, true); return !!d && !but.has(d.id); }
 
   /** One suggestion as it stands now, worked out from the documents and not from what its author says about it. */
-  async show(id: string): Promise<{ say: string; by: string; device: string; at: number; ops: Shown[] }> {
+  async show(id: string): Promise<{ say: string; by: string; device: string; at: number; hidden: number; ops: Shown[] }> {
     const k = this.get(id), found = new Map<number, Doc>(), ops: Shown[] = [];
-    for (const [n, o] of k.p.ops.entries()) { const d = "doc" in o ? await this.find(k, o) : undefined; if (d) found.set(n, d); }
-    const leaving = new Set(k.p.ops.flatMap((o, n) => (o.do === "move" && !this.saidOf(k, n) ? [found.get(n)?.id ?? ""] : [])));
-    for (const [n, o] of k.p.ops.entries()) {
+    for (const [n, o] of k.ops) { const d = "doc" in o ? await this.find(k, o) : undefined; if (d) found.set(n, d); }
+    const leaving = new Set([...k.ops].flatMap(([n, o]) => (o.do === "move" && !this.saidOf(k, n) ? [found.get(n)?.id ?? ""] : [])));
+    for (const [n, o] of k.ops) {
       const said = this.saidOf(k, n), d = found.get(n), path = d?.path ?? o.path, one = { n, do: o.do, title: titleOf(path), path, ...(d ? { doc: d.id } : {}) };
       if (o.do === "edit") {
         const lines = o.edits.flatMap(([f, p]) => linesOf(f, p));
@@ -254,9 +303,9 @@ export class Proposals {
         ops.push({ ...one, lines, ...(said ? { state: said } : this.taken(k, o.path, new Set()) ? { state: "misfit" as const, why: "A file of that name is there now." } : { state: "ready" as const }) });
       }
     }
-    return { say: k.p.say, by: k.p.by, device: k.p.device === this.device ? "" : k.p.device, at: k.p.at, ops };
+    return { say: k.p.say, by: k.p.by, device: k.p.device === this.device ? "" : k.p.device, at: k.p.at, hidden: k.of - k.ops.size, ops };
   }
-  private lost(k: Kept, o: Extract<Op, { doc: string }>): string { const place = this.place(k.part)!; return place.docs.has(o.doc) || place.at(o.path) ? "The file of that name isn’t the one that was meant, or it has changed since." : "The document isn’t on this wall."; }
+  private lost(k: Whole, o: Extract<Op, { doc: string }>): string { const place = this.place(k.part)!; return place.docs.has(o.doc) || place.at(o.path) ? "The file of that name isn’t the one that was meant, or it has changed since." : "The document isn’t on this wall."; }
   private async text(part: string, d: Doc) { const { bytes, stamp } = await this.place(part)!.read(d.id), f = readText(bytes); return { ...f, stamp, hash: await sha256(bytes) }; }
 
   /**
@@ -267,7 +316,7 @@ export class Proposals {
     return this.run(async () => {
       const k = this.get(id), place = this.place(k.part)!, want = this.openOf(k).filter((n) => !which || which.includes(n)), did = new Map<number, Did>(), left: { n: number; why: string }[] = [], moves: { n: number; id: string; from: string; path: string }[] = [];
       for (const n of want) {
-        const o = k.p.ops[n]!, no = (why: string) => void left.push({ n, why });
+        const o = k.ops.get(n)!, no = (why: string) => void left.push({ n, why });
         try {
           if (o.do === "create") {
             if (this.taken(k, o.path, new Set())) { no(`There is a file called ${baseOf(o.path)} already.`); continue; }
@@ -307,13 +356,16 @@ export class Proposals {
   /** No to all of it, or to the parts in `which`. */
   decline(id: string, which?: number[]): Promise<void> { return this.run(async () => { const k = this.get(id), ops = this.openOf(k).filter((n) => !which || which.includes(n)); if (ops.length) await this.write(k, "no", new Map(ops.map((n) => [n, {}]))); }); }
   /** Taken back again. The files are as they were, and this says so to everyone. */
-  undone(id: string, which: number[]): Promise<void> { return this.run(async () => { const k = this.get(id), ops = which.filter((n) => this.saidOf(k, n) === "yes"); if (ops.length) await this.write(k, "undone", new Map(ops.map((n) => [n, {}])), [...k.answers].flatMap(([name, a]) => (a.said === "yes" && ops.some((n) => a.ops.has(n)) ? [name] : []))); }); }
+  undone(id: string, which: number[]): Promise<void> { return this.run(async () => { const k = this.get(id), ops = which.filter((n) => this.saidOf(k, n) === "yes"); if (ops.length) await this.write(k, "undone", new Map(ops.map((n) => [n, {}])), true); }); }
 
-  private async write(k: Kept, said: Said, ops: Map<number, Did>, takes: string[] = []): Promise<void> {
+  private async write(w: Whole, said: Said, all: Map<number, Did>, back = false): Promise<void> {
+    for (const k of w.files) { const ops = new Map([...all].filter(([n]) => this.fileOf(w, n) === k).map(([n, d]) => [n - firstOf(k), d])); if (ops.size) await this.answer(k, said, ops, back ? [...k.answers].flatMap(([name, a]) => (a.said === "yes" && [...ops.keys()].some((n) => a.ops.has(n)) ? [name] : [])) : []); }
+  }
+  private async answer(k: Kept, said: Said, ops: Map<number, Did>, takes: string[]): Promise<void> {
     const at = Math.max(Date.now(), ...[...k.answers.values()].map((a) => a.at + 1)), name = `${k.id}~${said}~${at.toString(36)}~${this.deviceId}.json`;
     k.answers.set(name, { said, at, device: this.device, ops, takes });
     this.changed();
-    await this.place(k.part)!.disk.notes.write(`${DIR}/${name}`, enc.encode(JSON.stringify({ format: FORMAT, device: this.device, ...(takes.length ? { takes } : {}), ops: Object.fromEntries(ops) })));
+    await this.place(k.part)!.disk.notes.write(`${DIR}/${name}`, enc.encode(JSON.stringify({ format: FORMAT, device: this.device, ...(takes.length ? { takes } : {}), ops: Object.fromEntries(ops) })), k.at);
   }
 }
 

@@ -1,7 +1,7 @@
 // The rows that the desktop app, the web app and the cloud all agree on.
 
 /** How a file is drawn. "card" is for anything the wall can only name. */
-export type Kind = "docx" | "md" | "txt" | "pdf" | "html" | "image" | "sheet" | "slides" | "rtf" | "odt" | "epub" | "doc" | "iwork" | "play" | "mail" | "media" | "card";
+export type Kind = "docx" | "md" | "txt" | "pdf" | "html" | "image" | "sheet" | "slides" | "rtf" | "odt" | "epub" | "doc" | "iwork" | "play" | "mail" | "media" | "view" | "card";
 
 /**
  * Where a window sits. There are no coordinates: a window belongs to a group, stands in one of its
@@ -31,6 +31,8 @@ export interface Meta extends Place {
   path: string;
   /** When this row was last changed by a person, in milliseconds. */
   lt: number;
+  /** On its way to the cloud: the name the cloud had for it when this device last heard. If that is `path`, nobody renamed it here. */
+  was?: string;
 }
 
 export interface Doc extends Meta {
@@ -41,6 +43,8 @@ export interface Doc extends Meta {
   size: number;
   /** Which storage it is in. */
   part?: string;
+  /** In a shared view: the place of a document that this person can't open. */
+  shut?: boolean;
   /** Listed, but its contents are still in someone's cloud and not on this computer. */
   away?: boolean;
   /** Goes up by one each time the contents change in the cloud. 0 means never uploaded. */
@@ -78,11 +82,15 @@ export interface Version {
 }
 
 export interface Changes {
+  /** Made once for each cloud. If it is another one than the last time, or `seq` went back, this cloud doesn't remember what was agreed with it. */
+  epoch?: string;
   /** Pass this back as `since` next time. */
   seq: number;
   name: string;
   docs: Doc[];
   groups: Group[];
+  /** There is more after `seq`. */
+  more?: boolean;
 }
 
 /** What was read from a document, on its way to the cloud. */

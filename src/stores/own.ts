@@ -13,7 +13,7 @@ import { IdbKeeper } from "./idb.ts";
 import { PickedDisk } from "./picked.ts";
 import { Reading } from "./reading.ts";
 import { sendBy } from "./remote.ts";
-import type { Found, Look, StorageDesk, Store, StoreEvent, WallInfo, Written } from "./store.ts";
+import type { Answer, Left, Look, StorageDesk, Store, StoreEvent, WallInfo, Written } from "./store.ts";
 import { device } from "./web.ts";
 
 interface At { key: string; kind: PartKind; name: string; where: string; x: number | null; y: number | null; folder?: FileSystemDirectoryHandle; kept?: Kept }
@@ -70,6 +70,7 @@ export class OwnStore implements Store {
   private fns = new Set<(e: StoreEvent) => void>();
   constructor(wall: OwnWall) {
     this.wall = wall;
+    this.hub.settled = (was, id) => { if (was !== id) this.held = new Map([...this.held].map(([k, v]) => [k === was ? id : k, v])); this.tellParts(); };
     this.hub.placed = (id, at) => { const s = this.held.get(id)?.at; if (s && (s.x !== at.x || s.y !== at.y)) { s.x = at.x; s.y = at.y; void keep(wall); } };
   }
   on(fn: (e: StoreEvent) => void) { this.fns.add(fn); return () => { this.fns.delete(fn); }; }
@@ -92,10 +93,11 @@ export class OwnStore implements Store {
   }
   private async add(at: At): Promise<void> {
     if (at.folder && (await asks(at.folder)) !== "granted") throw new Error("the browser needs your permission for this folder again");
-    const disk = this.disk(at), keeper = await IdbKeeper.open(at.key), place = await Place.open(disk, { device: device(), deviceId: deviceId(), name: at.name, keeper }), h: Held = { at, place, keeper, skimmer: null };
+    const disk = this.disk(at), keeper = await IdbKeeper.open(at.key), place = await Place.open(disk, { device: device(), deviceId: deviceId(), who: person(), name: at.name, keeper, elsewhere: (id) => [...this.held.values()].some((q) => q.at !== at && q.place.docs.has(id)) }), h: Held = { at, place, keeper, skimmer: null };
     if (this.held.has(place.id)) { await place.close(); throw new Error(`it is already on this wall, as ${this.held.get(place.id)!.place.name}`); }
     if (!this.wall.stores.includes(at)) this.wall.stores.push(at);
     this.held.set(place.id, h); this.missing.delete(at);
+    place.on((e) => { if (e.type === "twin") { newDevice(e.id); for (const q of this.held.values()) q.place.rename(e.id); } });
     this.hub.add(place, at.kind, at.where, at.x === null || at.y === null ? null : { x: at.x, y: at.y });
     this.tellParts();
     void place.scan().then(async () => {
@@ -114,11 +116,13 @@ export class OwnStore implements Store {
   remove(ids: string[]) { return this.hub.remove(ids); }
   versions(id: string): Promise<Version[]> { return this.hub.versions(id); }
   readVersion(id: string, hash: string) { return this.hub.readVersion(id, hash); }
-  async find(q: string): Promise<Found[]> { return (await Promise.all([...this.held.values()].map((h) => h.keeper.find(q)))).flat(); }
+  find(q: string, parts: Left[], stop?: AbortSignal): Promise<Answer[]> { return Promise.all([...this.held.values()].map((h) => h.keeper.find(q, parts, stop))); }
   async looks(ids: string[]): Promise<Look[]> { return (await Promise.all([...this.held.values()].map((h) => h.keeper.looks(ids.filter((id) => h.place.docs.has(id)))))).flat(); }
   keepLook(id: string, stamp: string, look: Omit<Look, "id">): void { const h = [...this.held.values()].find((q) => q.place.docs.has(id)); if (h) void h.keeper.keepSkims([{ id, stamp, skim: { text: "", ...look } }], HOW).catch(() => {}); }
   picture(): Promise<string> { return Promise.resolve(""); }
   syncNow(): void { for (const h of this.held.values()) void h.place.scan(); }
+  async settle(part: string, who: string | null): Promise<void> { await this.held.get(part)?.place.settle(who); }
+  mayChange(id: string): Promise<boolean> { return this.hub.of(id)?.mayChange(id) ?? Promise.resolve(true); }
   confirmVanished(part: string): void { void this.held.get(part)?.place.confirmVanished(); }
 
   /** More storage for the wall that is open. */
@@ -141,4 +145,7 @@ export class OwnStore implements Store {
 
 type Asking = FileSystemDirectoryHandle & { queryPermission(o: object): Promise<PermissionState>; requestPermission(o: object): Promise<PermissionState> };
 const asks = (h: FileSystemDirectoryHandle): Promise<PermissionState> => (h as Asking).queryPermission?.({ mode: "readwrite" }) ?? Promise.resolve("granted");
-function deviceId(): string { try { const have = localStorage.getItem("wall-device"); if (have) return have; const id = randomId(); localStorage.setItem("wall-device", id); return id; } catch { return randomId(); } }
+/** Who is at this browser. The name is what they gave when they shared something, and empty until then. */
+function person(): { id: string; name: string } { let id = "", name = ""; try { id = localStorage.getItem("wall-person") ?? ""; name = localStorage.getItem("wall-me") ?? ""; if (!id) localStorage.setItem("wall-person", (id = randomId())); } catch { /* private window */ } return { id: id || deviceId(), name }; }
+const newDevice = (id: string): string => { try { localStorage.setItem("wall-device", id); } catch { /* it lasts as long as this page */ } return id; };
+function deviceId(): string { try { const have = localStorage.getItem("wall-device"); if (have) return have; return newDevice(randomId()); } catch { return randomId(); } }

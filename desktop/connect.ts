@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
+import { swap } from "./own.ts";
 
 interface Program { exe: string; /** The folder of the app while it is being developed. */ app: string | null; bridge: string; data(): string }
 export interface Way { id: string; name: string; there: boolean; done: boolean; /** What to paste, and where. */ text?: string; how?: string }
@@ -35,8 +36,7 @@ export async function connectTo(which: string, p: Program): Promise<string> {
   try { all = text.trim() ? (JSON.parse(text) as typeof all) : {}; if (!all || typeof all !== "object" || Array.isArray(all) || (all.mcpServers !== undefined && (typeof all.mcpServers !== "object" || !all.mcpServers))) throw new Error(); } catch { throw new Error("The settings of the Claude app can't be read, so they were left alone. Choose Others and paste it in yourself."); }
   all.mcpServers = { ...all.mcpServers, filewall: command(p) };
   if (text) await fs.writeFile(`${file}.before-filewall`, text, { mode: 0o600 });
-  await fs.writeFile(`${file}.tmp`, JSON.stringify(all, null, 2), { mode: 0o600 });
-  await fs.rename(`${file}.tmp`, file);
+  await swap(file, JSON.stringify(all, null, 2));
   told = true;
   return "Done. Quit the Claude app and open it again, and it can use FileWall.";
 }

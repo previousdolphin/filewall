@@ -13,7 +13,7 @@ export interface Doing {
   group: { id: string; rect: Rect } | null;
   lasso: { rect: Rect; kind: "pick" | "area" } | null;
 }
-type Kind = "pan" | "move" | "group" | "resize" | "pick" | "area";
+type Kind = "text" | "pan" | "move" | "group" | "resize" | "pick" | "area";
 interface Grip { kind: Kind; id: number; touch: boolean; x: number; y: number; px: number; py: number; moved: boolean; win: string | null; onTitle: boolean; key: string; region: string; dx: number; dy: number; /** Which one of a closed shelf. */ spine: string; shift: boolean; hold: number; vx: number; vy: number; t: number }
 
 const NOTHING: Doing = { carry: null, group: null, lasso: null };
@@ -50,6 +50,9 @@ export class Hands {
     on("pointerdown", this.down); on("pointermove", this.move); on("pointerup", this.up); on("pointercancel", this.cancel);
     on("wheel", this.wheel, { passive: false }); on("contextmenu", this.menu);
     window.addEventListener("keydown", this.key, { signal: this.off.signal }); window.addEventListener("keyup", this.keyUp, { signal: this.off.signal });
+    document.addEventListener("copy", this.copy, { signal: this.off.signal });
+    // The browser would go on selecting by itself, and lose its way between the words of a PDF.
+    document.addEventListener("mousemove", (e) => { if (this.printed && this.grip?.kind === "text") e.preventDefault(); }, { signal: this.off.signal });
     window.addEventListener("blur", () => { this.space = this.z = false; el.classList.remove("space"); }, { signal: this.off.signal });
     // Safari reports a trackpad pinch in its own way, and on an iPhone two fingers in both ways. Over an open page this is the only one.
     let last = 1;
@@ -74,6 +77,10 @@ export class Hands {
     }
     if (e.button > 1) return;
     if (w.menu) { w.menu = null; w.bump(); }
+    // Text in a page that is being read can be selected, like anywhere else. A drag beside it still moves the wall.
+    const read = !touch && !e.button && !this.space && w.reading && t.closest<HTMLElement>("[data-win]")?.dataset.win === w.reading && !!t.closest(".words span, .leaf :is(p, td, li, span, h1, h2, h3, h4, h5, h6, pre, text, tspan), .leaf .para");
+    if (read) { const on = t.closest(".words") && t.closest(".win"); this.printed = on ? { on, from: null, at: [] } : null; this.grip = { kind: "text", id: e.pointerId, touch, x: e.clientX, y: e.clientY, px: e.clientX, py: e.clientY, moved: false, win: w.reading, onTitle: false, key: "", region: "", spine: "", shift: false, dx: 0, dy: 0, hold: 0, vx: 0, vy: 0, t: 0 }; return; }
+    getSelection()?.removeAllRanges();
     (document.activeElement as HTMLElement | null)?.blur?.();
     w.camera.stop();
     const at = w.camera.toWorld(e.clientX, e.clientY), title = !!t.closest("[data-title]"), region = t.closest<HTMLElement>("[data-region]")?.dataset.region ?? "", group = t.closest<HTMLElement>("[data-group]")?.dataset.group, edge = !!t.closest("[data-edge]");
@@ -110,11 +117,13 @@ export class Hands {
       if (Math.hypot(e.clientX - g.x, e.clientY - g.y) < (g.touch ? 9 : 4)) return;
       g.moved = true;
       clearTimeout(g.hold);
+      if (g.kind === "text") { this.stretch(g, e); return; }
       if ((g.kind === "move" || g.kind === "group") && w.viewed) { g.kind = "pan"; w.onlyLooking(); }
       if (g.kind === "move" && !w.sel.has(g.win!)) { w.sel = new Set([g.win!]); w.bump(); }
       if (g.kind === "pan") this.el.classList.add("panning");
       if (g.kind === "move" || g.kind === "group") this.startDrift();
     }
+    if (g.kind === "text") { this.stretch(g, e); return; }
     const t = performance.now(), dt = Math.max(1, t - g.t);
     if (g.kind === "pan") { w.camera.pan(e.clientX - g.px, e.clientY - g.py); g.vx = 0.7 * ((e.clientX - g.px) / dt) + 0.3 * g.vx; g.vy = 0.7 * ((e.clientY - g.py) / dt) + 0.3 * g.vy; g.t = t; }
     g.px = e.clientX; g.py = e.clientY;
@@ -150,6 +159,7 @@ export class Hands {
     const g = this.grip, w = this.wall, d = this.doing;
     if (!g || g.id !== e.pointerId) return;
     this.drop();
+    if (g.kind === "text") { if (!g.moved && !String(getSelection() ?? "")) this.click(g); return; }
     if (!g.moved) { if (e.button !== 1) this.click(g); return; }
     if (g.kind === "pan") { if (g.touch && performance.now() - g.t < 60) this.coast(g.vx, g.vy); }
     else if (g.kind === "move" && d.carry) w.drop(d.carry.ids, d.carry.drop);
@@ -176,6 +186,39 @@ export class Hands {
     if (this.doing !== NOTHING) this.show({});
   }
 
+  /** The page whose printed words are being selected: where the selection began, and where each word lies. */
+  private printed: { on: Element; from: [Node, number] | null; at: { r: DOMRect; n: Node }[] } | null = null;
+  /** The selection goes to the letter nearest to the pointer, also from between two lines or beside them. */
+  private stretch(g: Grip, e: PointerEvent): void {
+    const p = this.printed; if (!p) return;
+    if (!p.at.length) for (const x of p.on.querySelectorAll(".words span")) { const n = x.firstChild, r = x.getBoundingClientRect(); if (n?.nodeType === 3 && r.width) p.at.push({ r, n }); }
+    const near = (x: number, y: number): [Node, number] | null => {
+      let best = p.at[0], least = Infinity;
+      for (const w of p.at) { const d = 4 * Math.max(w.r.top - y, y - w.r.bottom, 0) + Math.max(w.r.left - x, x - w.r.right, 0); if (d < least) { least = d; best = w; } }
+      if (!best) return null;
+      const range = document.createRange(), end = best.n.textContent?.length ?? 0; let a = 0, b = end; range.setStart(best.n, 0);
+      while (a < b) { const m = (a + b) >> 1; range.setStart(best.n, m); range.setEnd(best.n, m + 1); const r = range.getBoundingClientRect(); if (x > r.left + r.width / 2) a = m + 1; else b = m; }
+      return [best.n, a];
+    };
+    p.from ??= near(g.x, g.y); const to = near(e.clientX, e.clientY);
+    if (p.from && to) getSelection()?.setBaseAndExtent(p.from[0], p.from[1], to[0], to[1]);
+  }
+
+  /** All the text of the document that is being read, as far as it is drawn. */
+  private all(): void { const win = this.el.querySelector(".win.read"); if (win?.textContent?.trim()) getSelection()?.selectAllChildren(win); }
+
+  /** The words of a PDF lie one by one where they are printed. Copied, they are lines again. */
+  private copy = (e: ClipboardEvent): void => {
+    const s = getSelection(), r = s?.rangeCount ? s.getRangeAt(0).cloneRange() : null, win = this.el.querySelector(".win.read");
+    if (!r || r.collapsed || !win?.querySelector(".words") || !r.intersectsNode(win)) return;
+    // Only from the page being read, also when the mouse was let go over the one beside it.
+    if (!win.contains(r.startContainer)) r.setStart(win, 0);
+    if (!win.contains(r.endContainer)) r.setEnd(win, win.childNodes.length);
+    const got = r.cloneContents(); for (const x of got.querySelectorAll(".folio, .marks, .title")) x.remove();
+    const text = (got.textContent ?? "").replace(/[ \t]+\n/g, "\n").trim();
+    if (text && e.clipboardData) { e.clipboardData.setData("text/plain", text); e.preventDefault(); }
+  };
+
   private click(g: Grip): void {
     const w = this.wall;
     if (w.areaMode) { w.areaMode = false; w.bump(); return; }
@@ -188,7 +231,7 @@ export class Hands {
     const go = (fn: () => void) => { this.went = { x: g.x, y: g.y, at: now, go: fn }; fn(); }, to = (r: Rect) => go(() => w.zoomTo(r));
     if (g.region) { const q = w.regions().find((r) => r.key === g.region); if (q) to(q.rect); return; }
     if (g.kind === "group") { const q = w.l.group(g.key); if (q?.box) go(() => { w.openBox(g.key); if (g.spine) w.goTo(g.spine); }); else if (q) to(w.l.frame(q)); return; }
-    if (!g.win) { void w.close(); if (w.sel.size) { w.sel.clear(); w.bump(); } return; }
+    if (!g.win) { void w.close(); w.letGo(); if (w.sel.size) { w.sel.clear(); w.bump(); } return; }
     if (g.shift) { if (w.sel.has(g.win)) w.sel.delete(g.win); else w.sel.add(g.win); w.bump(); return; }
     if (title) { w.sel = new Set([g.win]); w.bump(); return; }
     // Too small to have picked one on purpose: go closer to where it is.
@@ -279,21 +322,24 @@ export class Hands {
     if ((w.open || w.reading) && !cmd && (/^\p{L}$/u.test(k) || k === "delete" || k === "backspace" || (k.length === 1 && k !== " " && w.writable()))) return;
     // A button that was reached with the keyboard is pressed with the keyboard.
     if ((k === "enter" || e.code === "Space") && t.closest?.("button, a, summary, [role=option]")?.matches(":focus-visible")) return;
-    if ((k === "delete" || k === "backspace") && t.closest?.("[data-ui]")?.matches(":focus-within") && t.matches(":focus-visible")) return;
+    if ((k === "delete" || k === "backspace") && t.closest?.("[data-ui]")?.matches(":focus-within") && t.matches(":focus-visible") && !t.matches(".list .rows")) return;
     const go = (fn: () => void) => { e.preventDefault(); fn(); };
     if (cmd) {
       if (k === "z") go(e.shiftKey ? w.redo : w.undo);
       else if (k === "y") go(w.redo);
-      else if (k === "a") go(() => w.selectAll());
-      else if (k === "g") go(() => w.group([...w.sel]));
+      else if (k === "a") go(() => { if (w.reading) this.all(); else w.selectAll(); });
+      else if (k === "g") go(() => w.group([...w.chosen()]));
       else if (k === "0") go(() => w.whole());
       else if (k === "=" || k === "+") go(() => w.step(1));
       else if (k === "-") go(() => w.step(-1));
       return;
     }
+    if (k === "l" && !e.altKey) { go(() => w.turnList()); return; }
+    // The list has keys of its own. What only makes sense on the wall is left out while it is up.
+    if (w.listing && !(k === "/" || k === "?" || k === "n" || (w.sel.size && (k === "g" || k === "f2" || k === "delete" || k === "backspace")))) return;
     if (e.code === "Space") { e.preventDefault(); if (!e.repeat) { this.space = true; this.el.classList.add("space"); } return; }
     if (k === "z") { this.z = true; return; }
-    const ids = [...w.sel];
+    const ids = [...w.chosen()];
     if (w.reading && (k === "pagedown" || k === "arrowdown")) go(() => w.scroll(k === "pagedown" ? (w.camera.h - w.camera.top) * 0.86 : 90));
     else if (w.reading && (k === "pageup" || k === "arrowup")) go(() => w.scroll(k === "pageup" ? (w.camera.h - w.camera.top) * -0.86 : -90));
     else if (w.reading && (k === "arrowright" || k === "arrowleft")) go(() => w.page(k === "arrowright" ? 1 : -1));

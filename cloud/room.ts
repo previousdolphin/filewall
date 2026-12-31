@@ -1,27 +1,39 @@
-import { DurableObject } from "cloudflare:workers";
-import { type Found, INDEX, lookUp } from "../shared/find.ts";
+import { type Answer, INDEX, type Left, lookUp, Stopped } from "../shared/find.ts";
 import type { Changes, Doc, Group, Lent, Meta, Version } from "../shared/types.ts";
 import { isKey, shaped, toSpot } from "../shared/lattice.ts";
+import { named } from "../shared/merge.ts";
 import { dressed } from "../shared/things.ts";
 import { cleanPath, isId, isPath } from "../shared/paths.ts";
+import { randomId } from "../shared/disk.ts";
 import { worthKeeping } from "../shared/versions.ts";
 
-type Cell = Record<string, SqlStorageValue>;
-export type CommitInput = { id: string; base: number; hash: string; size: number; by: string; meta: Omit<Meta, "id"> | null };
-export type CommitResult = { ok: true; doc: Doc } | { ok: false; doc: Doc };
+/** One row, as it comes out of the database. */
+export type Cell = Record<string, unknown>;
+/** The little of SQLite that a wall needs. Cloudflare has it in this form, server.ts makes it from Node's. */
+export interface Sql { exec(query: string, ...given: unknown[]): { toArray(): Cell[]; [Symbol.iterator](): Iterator<Cell> } }
+export type CommitInput = { id: string; base: number; hash: string; size: number; by: string; meta: Omit<Meta, "id"> | null; /** What `claim` answered. */ claim?: number; /** The date the contents have where they come from. Older devices don't say, and then it is now. */ at?: number | undefined };
+/** Without a document, this wall has never heard of it, although the other side thinks it has. */
+export type CommitResult = { ok: true; doc: Doc } | { ok: false; doc: Doc | null; /** The contents may have been cleared away since they were claimed, so they have to come once more. */ again?: true };
 
-const MINUTES_AHEAD = 5 * 60_000;
+const MINUTES_AHEAD = 5 * 60_000, DAY = 86_400_000;
+/** How long the versions of a deleted document are kept, and how long clearing something away may take. */
+const MONTH = 30 * DAY, CLEARING = 10 * 60_000;
 
 /**
  * One wall. It decides which version of a document is current and hands out the order of events (`seq`).
- * File contents live in R2; this holds only the rows. Sockets are a doorbell: they say "something
- * changed", and each device then asks for what it is missing.
+ * File contents live elsewhere; this holds only the rows. It doesn't know what it runs on. `tell` is a
+ * doorbell: it says "something changed", and each device then asks for what it is missing.
+ *
+ * It also decides which contents nobody needs any more: earlier versions get sparser with time, and a deleted
+ * document loses its versions after a month. What nothing uses is noted in `loose`, and only what has been in there
+ * for a day is really cleared away. Whoever is about to use some contents says so first (`claim`).
  */
-export class Room extends DurableObject<Env> {
-  private sql = this.ctx.storage.sql;
+export class Room {
+  private sql: Sql;
+  private tell: (text: string) => void;
 
-  constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, env);
+  constructor(sql: Sql, tell: (text: string) => void) {
+    this.sql = sql; this.tell = tell;
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS facts (k TEXT PRIMARY KEY, v TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS docs (
@@ -37,6 +49,9 @@ export class Room extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS versions (
         doc TEXT NOT NULL, rev INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, who TEXT NOT NULL,
         at INTEGER NOT NULL, PRIMARY KEY (doc, rev));
+      CREATE INDEX IF NOT EXISTS versions_hash ON versions (hash);
+      CREATE INDEX IF NOT EXISTS docs_hash ON docs (hash);
+      CREATE TABLE IF NOT EXISTS loose (hash TEXT PRIMARY KEY, at INTEGER NOT NULL, going INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS walls (id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS storages (id TEXT PRIMARY KEY, v TEXT NOT NULL, at INTEGER NOT NULL);
       ${INDEX}
@@ -44,52 +59,64 @@ export class Room extends DurableObject<Env> {
     // Walls that were made before windows had shapes. Null means that nobody has said anything about it.
     if (!this.sql.exec("PRAGMA table_info(groups)").toArray().some((c) => c.name === "box")) { this.sql.exec("ALTER TABLE groups ADD COLUMN behind TEXT"); this.sql.exec("ALTER TABLE groups ADD COLUMN box TEXT"); }
     if (!this.sql.exec("PRAGMA table_info(docs)").toArray().some((c) => c.name === "shape")) this.sql.exec("ALTER TABLE docs ADD COLUMN shape TEXT");
-    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    this.sql.exec("INSERT OR IGNORE INTO facts VALUES ('epoch', ?)", randomId());
   }
 
   // ── Rows ──────────────────────────────────────────────────────────────────
 
-  changes(since: number): Changes {
-    const docs = this.sql.exec("SELECT * FROM docs WHERE seq > ? ORDER BY seq", since).toArray().map(toDoc);
-    const groups = this.sql.exec("SELECT * FROM groups WHERE seq > ? ORDER BY seq", since).toArray().map(toGroup);
-    return { seq: this.seq(), name: this.fact("name") ?? "", docs, groups };
+  /** What is new since then. Somebody who asks for at most so many documents gets them in portions, each with the groups its documents hang in. */
+  changes(since: number, most = 0, epoch = ""): Changes {
+    // Somebody has heard more from this very cloud than ever happened in it. So an older copy of it was put back, and from now on it is another one: everybody compares everything again.
+    if (epoch && since > this.seq() && epoch === this.fact("epoch")) this.renew();
+    const docs = this.sql.exec("SELECT * FROM docs WHERE seq > ? ORDER BY seq LIMIT ?", since, most || -1).toArray(), name = this.fact("name") ?? "", more = most > 0 && docs.length === most;
+    const upto = more ? Number(docs.at(-1)!.seq) : this.seq();
+    const groups = more
+      ? this.sql.exec("SELECT * FROM groups WHERE seq > ? AND (seq <= ? OR id IN (SELECT grp FROM docs WHERE seq > ? AND seq <= ?)) ORDER BY seq", since, upto, since, upto)
+      : this.sql.exec("SELECT * FROM groups WHERE seq > ? ORDER BY seq", since);
+    return { epoch: this.fact("epoch") ?? "", seq: upto, name, docs: docs.map(toDoc), groups: groups.toArray().map(toGroup), ...(more ? { more } : {}) };
   }
 
   /** Accepts new contents only when they were made from the current version. */
   commit(input: CommitInput): CommitResult {
+    // A computer that went to sleep in the middle of this, for more than a day.
+    if (input.claim !== undefined && input.claim !== this.sweeps() + 1 && !this.used(input.hash)) { this.release(input.hash, Date.now()); return { ok: false, doc: null, again: true }; }
     const now = this.doc(input.id);
-    const at = Date.now();
+    // Two times: when it arrived, which is what the versions go by, and the date of the document, which may be years ago.
+    const at = Date.now(), dated = input.at === undefined ? at : this.stamp(input.at);
     if (!now) {
       const m = input.meta && sound(input.meta);
-      if (!m) throw new Error("A new document needs a name and a place.");
+      if (!m) { this.release(input.hash, at); return { ok: false, doc: null }; }
       const seq = this.next();
       this.sql.exec(
         "INSERT INTO docs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)",
-        input.id, m.path, m.grp, m.col, m.ord, m.rows, +m.fit, +m.min, this.stamp(m.lt), input.hash, input.size, 1, input.by, at, seq, m.shape ?? null,
+        input.id, m.path, m.grp, m.col, m.ord, m.rows, +m.fit, +m.min, this.stamp(m.lt), input.hash, input.size, 1, input.by, dated, seq, m.shape ?? null,
       );
       this.keep(input, 1, at);
       this.ring(seq);
       return { ok: true, doc: this.doc(input.id)! };
     }
-    if (now.hash === input.hash && !now.gone) return { ok: true, doc: now };
-    if (now.rev !== input.base || now.gone) return { ok: false, doc: now };
+    if (now.hash === input.hash && !now.gone) { this.sql.exec("DELETE FROM loose WHERE hash = ?", input.hash); return { ok: true, doc: now }; }
+    if (now.rev !== input.base || now.gone) { this.release(input.hash, at); return { ok: false, doc: now }; }
     const seq = this.next();
-    this.sql.exec("UPDATE docs SET hash = ?, size = ?, rev = rev + 1, who = ?, at = ?, seq = ? WHERE id = ?", input.hash, input.size, input.by, at, seq, input.id);
+    this.sql.exec("UPDATE docs SET hash = ?, size = ?, rev = rev + 1, who = ?, at = ?, seq = ? WHERE id = ?", input.hash, input.size, input.by, dated, seq, input.id);
     this.keep(input, now.rev + 1, at);
     this.ring(seq);
     return { ok: true, doc: this.doc(input.id)! };
   }
 
-  /** Names and places. The most recent change to each row wins. */
+  /** Names and places. The most recent change to each row wins, but a new name isn't lost because somebody moved the window. */
   meta(docs: Meta[], groups: Group[]): number {
     let seq = 0;
     for (const sent of docs) {
       const m = sound(sent), now = this.doc(m.id), lt = this.stamp(m.lt);
-      if (!now || lt <= now.lt) continue;
+      if (!now) continue;
+      const later = lt > now.lt, path = named(typeof sent.was === "string" ? sent.was : undefined, m.path, now.path, later);
+      if (!later && path === now.path) continue;
       seq = this.next();
+      if (!later) { this.sql.exec("UPDATE docs SET path = ?, seq = ? WHERE id = ?", path, seq, m.id); continue; }
       this.sql.exec(
         "UPDATE docs SET path = ?, grp = ?, col = ?, ord = ?, n_rows = ?, fit = ?, folded = ?, lt = ?, seq = ?, shape = coalesce(?, shape) WHERE id = ?",
-        m.path, m.grp, m.col, m.ord, m.rows, +m.fit, +m.min, lt, seq, m.shape ?? null, m.id,
+        path, m.grp, m.col, m.ord, m.rows, +m.fit, +m.min, lt, seq, m.shape ?? null, m.id,
       );
     }
     for (const g of groups) {
@@ -106,7 +133,7 @@ export class Room extends DurableObject<Env> {
     return this.seq();
   }
 
-  /** The row stays, marked gone, so that every device hears about it. The file stays in R2. */
+  /** The row stays, marked gone, so that every device hears about it. The file stays for a month. */
   remove(id: string, base: number, by: string): CommitResult | null {
     const now = this.doc(id);
     if (!now) return null;
@@ -120,13 +147,58 @@ export class Room extends DurableObject<Env> {
   }
 
   versions(id: string): Version[] {
-    // All of them are kept. The list gets sparser the further back it goes, but it always reaches the first one.
+    // The list gets sparser the further back it goes, but it always reaches the first one.
     const all = this.sql.exec("SELECT hash, size, who, at FROM versions WHERE doc = ? ORDER BY rev DESC", id).toArray(), keep = worthKeeping(all.map((v) => Number(v.at)), Date.now(), all.length - 1);
     return all.filter((_, i) => keep.has(i)).map((v) => ({ hash: String(v.hash), size: Number(v.size), by: String(v.who), at: Number(v.at) }));
   }
 
-  has(hash: string): boolean {
-    return this.sql.exec("SELECT 1 FROM versions WHERE hash = ? LIMIT 1", hash).toArray().length > 0;
+  // ── Clearing away ─────────────────────────────────────────────────────────
+  // The only part of the cloud that destroys contents, and it is switched off unless somebody asks for it (see clear in
+  // api.ts). Nothing goes that a row still leads to, nothing that was needed
+  // within the last day, and nothing that somebody is bringing at this moment.
+
+  /** Somebody is about to bring these contents, or to use the ones that are there. For a day they are safe. The answer goes with the commit. 0 if they are being cleared away right now. */
+  claim(hash: string): number {
+    const now = Date.now(), r = this.sql.exec("SELECT going FROM loose WHERE hash = ?", hash).toArray()[0];
+    if (r && Number(r.going) > now - CLEARING) return 0;
+    if (r) this.sql.exec("DELETE FROM loose WHERE hash = ?", hash);
+    this.release(hash, now);
+    return this.sweeps() + 1;
+  }
+  private sweeps(): number { return Number(this.fact("sweeps") ?? 0); }
+  /** Contents that nothing has used for a day, at most so many. They are looked at once more, and from here on they count as going. */
+  sweep(most = 500): string[] {
+    const now = Date.now(), out: string[] = [];
+    for (const { id } of this.sql.exec("SELECT id FROM docs d WHERE gone = 1 AND at < ? AND EXISTS (SELECT 1 FROM versions WHERE doc = d.id) LIMIT 200", now - MONTH).toArray()) {
+      const all = this.sql.exec("SELECT DISTINCT hash FROM versions WHERE doc = ?", id).toArray();
+      this.sql.exec("DELETE FROM versions WHERE doc = ?", id);
+      for (const v of all) this.release(String(v.hash), now);
+    }
+    for (const { hash } of this.sql.exec("SELECT hash FROM loose WHERE at < ? AND going <= ? ORDER BY at LIMIT ?", now - DAY, now - CLEARING, most).toArray()) {
+      if (this.used(String(hash))) { this.sql.exec("DELETE FROM loose WHERE hash = ?", hash); continue; }
+      this.sql.exec("UPDATE loose SET going = ? WHERE hash = ?", now, hash); out.push(String(hash));
+    }
+    if (out.length) this.sql.exec("INSERT OR REPLACE INTO facts VALUES ('sweeps', ?)", String(this.sweeps() + 1));
+    return out;
+  }
+  /** How many contents nothing has used for a day. Only counts. */
+  spare(): number { return Number(this.sql.exec("SELECT count(*) AS n FROM loose l WHERE at < ? AND NOT EXISTS (SELECT 1 FROM versions WHERE hash = l.hash) AND NOT EXISTS (SELECT 1 FROM docs WHERE hash = l.hash AND gone = 0)", Date.now() - DAY).toArray()[0]!.n); }
+  /** Those are gone now. */
+  swept(list: string[]): void { for (const h of list) this.sql.exec("DELETE FROM loose WHERE hash = ? AND going > 0", h); }
+  /** Whether there will be something to clear away. */
+  untidy(): boolean { return this.sql.exec("SELECT 1 FROM loose LIMIT 1").toArray().length > 0 || this.sql.exec("SELECT 1 FROM docs d WHERE gone = 1 AND EXISTS (SELECT 1 FROM versions WHERE doc = d.id) LIMIT 1").toArray().length > 0; }
+
+  /** The id of the wall this is, which is a part of the names of its files. It is told once and written down. */
+  called(id?: string): string { if (id && !this.wall) { this.wall = this.fact("wall") ?? ""; if (!this.wall) { this.sql.exec("INSERT INTO facts VALUES ('wall', ?)", id); this.wall = id; } } return this.wall || (this.fact("wall") ?? ""); }
+  private wall = "";
+
+  private used(hash: string): boolean { return this.sql.exec("SELECT 1 FROM versions WHERE hash = ? LIMIT 1", hash).toArray().length > 0 || this.sql.exec("SELECT 1 FROM docs WHERE hash = ? AND gone = 0 LIMIT 1", hash).toArray().length > 0; }
+  private release(hash: string, now: number): void { if (!this.used(hash)) this.sql.exec("INSERT INTO loose VALUES (?, ?, 0) ON CONFLICT (hash) DO UPDATE SET at = excluded.at", hash, now); }
+  /** Lets go of the versions of one document that the list doesn't show any more. */
+  private thin(id: string, now: number): void {
+    const all = this.sql.exec("SELECT rev, hash, at FROM versions WHERE doc = ? ORDER BY rev DESC", id).toArray(), keep = worthKeeping(all.map((v) => Number(v.at)), now, all.length - 1), old = all.filter((_, i) => !keep.has(i)).slice(0, 2000);
+    for (const v of old) this.sql.exec("DELETE FROM versions WHERE doc = ? AND rev = ?", id, v.rev);
+    for (const v of old) this.release(String(v.hash), now);
   }
 
   setName(name: string): void {
@@ -146,13 +218,27 @@ export class Room extends DurableObject<Env> {
       const now = this.doc(String(l.id));
       if (!now || now.gone || now.hash !== l.hash) continue;
       this.unskim(now.id);
-      const { n } = this.sql.exec("INSERT INTO skims (id, stamp, how, pages, look) VALUES (?, ?, 0, ?, ?) RETURNING n", now.id, now.hash, Math.max(1, Math.floor(Number(l.pages)) || 1), String(l.look ?? "").slice(0, 200_000)).one();
-      if (l.text) this.sql.exec("INSERT INTO words (rowid, text) VALUES (?, ?)", Number(n), String(l.text).slice(0, 1_500_000));
+      const { n } = this.sql.exec("INSERT INTO skims (id, stamp, how, pages, look) VALUES (?, ?, 0, ?, ?) RETURNING n", now.id, now.hash, Math.max(1, Math.floor(Number(l.pages)) || 1), String(l.look ?? "").slice(0, 200_000)).toArray()[0]!;
+      if (l.text) this.sql.exec("INSERT INTO words (rowid, text) VALUES (?, ?)", Number(n), String(l.text).normalize("NFC").slice(0, 1_500_000));
     }
   }
   private unskim(id: string): void { const r = this.sql.exec("SELECT n FROM skims WHERE id = ?", id).toArray()[0]; if (r) { this.sql.exec("DELETE FROM words WHERE rowid = ?", r.n); this.sql.exec("DELETE FROM skims WHERE n = ?", r.n); } }
   looks(ids: string[]): { id: string; pages: number; look: string }[] { return ids.slice(0, 2000).flatMap((id) => this.sql.exec("SELECT id, pages, look FROM skims WHERE id = ?", String(id)).toArray().map((r) => ({ id: String(r.id), pages: Number(r.pages), look: String(r.look) }))); }
-  find(q: string): Found[] { return lookUp(q, (sql, ...given) => this.sql.exec(sql, ...given), 600); }
+  /** What is being looked for right now, by who asks. */
+  private asking = new Map<string, { n: number; stop: boolean }>();
+  /** `by` is one tab, and `n` counts its questions. A newer one ends the one before it, so that the last word somebody types gets all the time there is. Null if it was ended, or came too late. */
+  async find(q: string, parts: Left[] = [], by = "", n = 0): Promise<Answer | null> {
+    const who = String(by).slice(0, 64), before = this.asking.get(who), mine = { n: Number(n) || 0, stop: false };
+    if (who && before) { if (before.n > mine.n) return null; before.stop = true; }
+    if (who) this.asking.set(who, mine);
+    try { return await this.lookFor(q, parts, () => mine.stop); }
+    catch (e) { if (e instanceof Stopped) return null; throw e; }
+    finally { if (this.asking.get(who) === mine) this.asking.delete(who); }
+  }
+  private lookFor(q: string, parts: Left[], stop: () => boolean): Promise<Answer> {
+    const sound = (Array.isArray(parts) ? parts : []).slice(0, 60).map((p): Left => ({ row: Number(p?.row) || 0, left: Number(p?.left) || 0, ...(Array.isArray(p?.ids) ? { ids: p.ids.slice(0, 500).map(String) } : {}) }));
+    return lookUp(String(q).slice(0, 1400), (sql, ...given) => this.sql.exec(sql, ...given) as Iterable<Record<string, unknown>>, { exact: 600, most: 8000, stop }, sound);
+  }
 
   // ── The list of walls (one extra room, called "~walls") ───────────────────
 
@@ -167,25 +253,17 @@ export class Room extends DurableObject<Env> {
   // Buckets and servers opened from the web app. What is secret in them is locked before it comes here.
   storages(): string[] { return this.sql.exec("SELECT v FROM storages ORDER BY at").toArray().map((r) => String(r.v)); }
   storage(id: string): string | null { const r = this.sql.exec("SELECT v FROM storages WHERE id = ?", id).toArray()[0]; return r ? String(r.v) : null; }
-  keepStorage(id: string, v: string): void { this.sql.exec("INSERT OR REPLACE INTO storages VALUES (?,?,?)", id, v, Date.now()); }
+  keepStorage(id: string, v: string): void { this.sql.exec("INSERT INTO storages VALUES (?,?,?) ON CONFLICT (id) DO UPDATE SET v = excluded.v", id, v, Date.now()); }
   dropStorage(id: string): void { this.sql.exec("DELETE FROM storages WHERE id = ?", id); }
+
+  /** Forgets who it is, so that every device compares everything with it again. For a wall that was put back from a backup. */
+  renew(): void { this.sql.exec("UPDATE facts SET v = ? WHERE k = 'epoch'", randomId()); }
 
   // ── Doorbell ──────────────────────────────────────────────────────────────
 
-  async fetch(): Promise<Response> {
-    const { 0: client, 1: server } = new WebSocketPair();
-    this.ctx.acceptWebSocket(server);
-    server.send(JSON.stringify({ seq: this.seq() }));
-    return new Response(null, { status: 101, webSocket: client });
-  }
-
-  webSocketMessage(): void {}
-  webSocketClose(ws: WebSocket, code: number): void { ws.close(code === 1005 || code === 1006 ? 1000 : code); }
-
-  private ring(seq: number): void {
-    const text = JSON.stringify({ seq });
-    for (const ws of this.ctx.getWebSockets()) try { ws.send(text); } catch { /* it is closing */ }
-  }
+  /** What a device hears first when it starts to listen. */
+  hello(): string { return JSON.stringify({ seq: this.seq() }); }
+  private ring(seq: number): void { this.tell(JSON.stringify({ seq })); }
 
   // ── Small helpers ─────────────────────────────────────────────────────────
 
@@ -207,6 +285,8 @@ export class Room extends DurableObject<Env> {
   }
   private keep(input: CommitInput, rev: number, at: number): void {
     this.sql.exec("INSERT OR REPLACE INTO versions VALUES (?,?,?,?,?,?)", input.id, rev, input.hash, input.size, input.by, at);
+    this.sql.exec("DELETE FROM loose WHERE hash = ?", input.hash);
+    this.thin(input.id, at);
   }
 }
 

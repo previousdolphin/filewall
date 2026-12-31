@@ -8,20 +8,27 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import { sha256 } from "../shared/disk.ts";
 import type { Hub } from "../shared/hub.ts";
-import { baseOf, cleanName, extOf, isId } from "../shared/paths.ts";
+import { baseOf, cleanName, couldBe, isId, mayOpen } from "../shared/paths.ts";
 import { message } from "../shared/place.ts";
+import { swap } from "./own.ts";
 
 /** What is written down beside a copy, so that it finds its way back even after a crash. */
 interface Note { id: string; name: string; /** The stamp of what the copy was made from. */ base: string; /** The contents that are known to be safe. */ hash: string }
 interface Out extends Note { /** Its own folder, which nobody else could have made. */ dir: string; file: string; eye: FSWatcher | null; soon: ReturnType<typeof setTimeout> | null; work: Promise<void>; failed: boolean }
 
-/** Files that are read, looked at or listened to. Anything else could be a program, and who knows who put it in the bucket. */
-const HARMLESS = new Set("docx docm dotx doc rtf odt ott fodt pages md markdown mdown mkd txt text log json yaml yml csv tsv tex bib rst adoc org fountain spmd srt vtt fdx pdf epub mobi azw3 xlsx xlsm xltx xls xlt ods fods ots numbers pptx pptm ppsx potx ppt pps pot odp fodp otp key odg fodg otg vsdx eml msg png jpg jpeg jfif gif webp avif bmp heic heif tif tiff dng cr2 cr3 nef arw raf psd ai indd sketch afdesign afphoto afpub mp4 m4v mov webm mkv avi wmv mp3 m4a aac wav ogg oga flac opus aif aiff wma".split(" "));
 const run = promisify(execFile);
 /** Tells the system that this came from somewhere else, so that Word and the others are as careful with it as with a download. */
 async function mark(file: string): Promise<void> {
   if (process.platform === "darwin") await run("/usr/bin/xattr", ["-w", "com.apple.quarantine", `0081;${Math.floor(Date.now() / 1000).toString(16)};FileWall;`, file]);
   else if (process.platform === "win32") await fs.writeFile(`${file}:Zone.Identifier`, "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+/** A file of this computer in its own program. One that could be a program itself is only shown, unless somebody says otherwise. They are asked by the app and not by the window, because it is the window that can't be trusted with this. */
+export async function openHere(file: string, o: { ask(message: string, detail: string): Promise<boolean>; open(file: string): Promise<string>; show(file: string): void }): Promise<void> {
+  const name = path.basename(file).replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+  if (mayOpen(file, true) !== "yes" && !(await o.ask(`Open ${name}?`, `It is ${couldBe(name)}, and in a shared folder somebody else may have put it there. Open it only if you know what it does.`))) { o.show(file); return; }
+  const wrong = await o.open(file);
+  if (wrong) throw new Error(wrong);
 }
 
 export class HandOff {
@@ -39,7 +46,7 @@ export class HandOff {
     const d = this.hub.of(id)?.docs.get(id), was = this.out.get(id);
     if (!d) throw new Error("That document isn't on the wall any more.");
     const name = cleanName(baseOf(d.path));
-    if (!HARMLESS.has(extOf(name))) throw new Error(`${extOf(name) ? `a file that ends in .${extOf(name)}` : "a file without an ending"} could be a program, and this one comes from a storage that others may write to. So the wall doesn't open it on this computer.`);
+    if (mayOpen(name) !== "yes") throw new Error(`${couldBe(name)}, and this one comes from a storage that others may write to. So the wall doesn't open it on this computer.`);
     if (was) { await this.back(was); if (was.failed) return was.file; }
     const { bytes, stamp } = await this.hub.read(id), hash = await sha256(bytes);
     if (was && was.id === id && was.name === name) {
@@ -62,7 +69,7 @@ export class HandOff {
     const tmp = path.join(path.dirname(file), `.${randomBytes(6).toString("hex")}`);
     try { await fs.writeFile(tmp, bytes, { flag: "wx", mode: 0o600 }); await mark(tmp); await fs.rename(tmp, file); } catch (e) { await fs.rm(tmp, { force: true }).catch(() => {}); throw e; }
   }
-  private async note({ id, name, base, hash, dir }: Out): Promise<void> { await fs.writeFile(`${dir}.tmp`, JSON.stringify({ id, name, base, hash }), { mode: 0o600 }); await fs.rename(`${dir}.tmp`, `${dir}.json`); }
+  private async note({ id, name, base, hash, dir }: Out): Promise<void> { await swap(`${dir}.json`, JSON.stringify({ id, name, base, hash })); }
   /** Only ever a folder that was made in here. */
   private async clear(o: Out): Promise<void> { await fs.rm(o.dir, { recursive: true, force: true }).catch(() => {}); await fs.rm(`${o.dir}.json`, { force: true }).catch(() => {}); }
   private later(o: Out, ms: number): void { if (o.soon) clearTimeout(o.soon); o.soon = setTimeout(() => { o.soon = null; void this.back(o); }, ms); }

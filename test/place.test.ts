@@ -13,8 +13,10 @@ import { HandOff } from "../desktop/handoff.ts";
 import { SqliteKeeper } from "../desktop/keep.ts";
 import { Changed, type Disk, folderIs } from "../shared/disk.ts";
 import { Hub } from "../shared/hub.ts";
+import { Lattice } from "../shared/lattice.ts";
 import { ask } from "../shared/net.ts";
 import { Place, type Row } from "../shared/place.ts";
+import { Proposals } from "../shared/proposals.ts";
 import { S3Disk, s3From } from "../shared/s3.ts";
 import { DavDisk, davFrom } from "../shared/webdav.ts";
 import { Zip } from "../shared/zip.ts";
@@ -154,11 +156,81 @@ test("a folder that can't be read is not a folder that was emptied", async () =>
   await p.scan(); lose(p); await p.scan(); assert.equal(p.docs.size, 19); await p.close();
 });
 
+test("files that can't be looked at aren't gone, however they are asked for", { skip: (process.getuid?.() === 0 || process.platform === "win32") && "this account can open everything" }, async () => {
+  const dir = await fs.mkdtemp(path.join(tmp, "listed-")), d = new LocalDisk(dir); for (let i = 0; i < 40; i++) await d.write(`${i < 5 ? "Few" : i < 30 ? "Many" : "Open"}/${i}.txt`, bytes("x"), null);
+  const p = await Place.open(d, { device: "S", name: "B", watch: false }); await p.scan(); let asked = 0; p.on((e) => { if (e.type === "vanished") asked += e.ids.length; });
+  // The names in it can be read, and nothing else.
+  for (const f of ["Few", "Many"]) await fs.chmod(path.join(dir, f), 0o444);
+  try {
+    await assert.rejects(d.stat("Few/0.txt"), /aren't allowed|keeps it closed/); await assert.rejects(d.stat("Few/new.txt")); assert.equal(await d.stat("Open/new.txt"), null);
+    await p.scan(); assert.deepEqual(p.blind.sort(), ["Few/0.txt", "Few/1.txt", "Few/2.txt", "Few/3.txt", "Few/4.txt", "Many"]); lose(p); await p.scan(); assert.equal(p.docs.size, 40);
+    await (p as unknown as { glance(dirs: string[]): Promise<void> }).glance(["Few", "Many"]); lose(p); await (p as unknown as { glance(dirs: string[]): Promise<void> }).glance(["Few", "Many"]); assert.equal(p.docs.size, 40);
+  } finally { for (const f of ["Few", "Many"]) await fs.chmod(path.join(dir, f), 0o755); }
+  // A list that leaves some out without a word: each is asked for by its name before it counts as gone.
+  const walk = d.walk.bind(d); d.walk = (found, stop) => walk((files) => found(files.filter((e) => !e.path.startsWith("Few/"))), stop); await fs.rm(path.join(dir, "Few/0.txt"));
+  await p.scan(); lose(p); await p.scan(); assert.equal(p.docs.size, 39); assert.equal(asked, 0);
+  d.walk = walk; await p.scan(); assert.equal(p.live().filter((q) => q.lost).length, 0); await p.close();
+});
+
+test("before many files are deleted everywhere, somebody is asked", async () => {
+  const dir = await fs.mkdtemp(path.join(tmp, "asked-")), d = new LocalDisk(dir); for (let i = 0; i < 100; i++) await d.write(`F${i % 4}/${i}.txt`, bytes("x"), null);
+  const p = await Place.open(d, { device: "S", name: "B", watch: false }); await p.scan(); p.link = { url: "https://wall.example", cursor: 1 }; for (const q of p.live()) p.set(q, { cloud: { rev: 1, hash: "h", lt: 0, stamp: q.stamp } });
+  let asked: string[] = []; p.on((e) => { if (e.type === "vanished") asked = e.ids; }); const rm = async (from: number, to: number) => { for (let i = from; i < to; i++) await fs.rm(path.join(dir, `F${i % 4}/${i}.txt`)); await p.scan(); lose(p); await p.scan(); };
+  await rm(0, 20); assert.deepEqual([asked.length, p.tombs.length, p.docs.size], [0, 20, 80]); await rm(20, 41); assert.deepEqual([asked.length, p.tombs.length, p.docs.size], [21, 20, 80]); await p.confirmVanished(); assert.deepEqual([p.tombs.length, p.docs.size], [41, 59]);
+  // Another file under the same name with other capitals: on many disks the old name still leads somewhere.
+  const old = p.at("F3/99.txt")!; await fs.rm(path.join(dir, "F3/99.txt")); await sleep(20); await fs.writeFile(path.join(dir, "F3/99.TXT"), "something else, and longer"); await p.scan(); lose(p); await p.scan(); assert.deepEqual([!!p.at("F3/99.txt"), !!p.at("F3/99.TXT"), p.docs.size], [false, true, 59]); assert.ok(old);
+  await p.close();
+});
+
+test("a list of files that breaks off in the middle is no list", async () => {
+  const names = Array.from({ length: 20 }, (_, i) => `File ${i}.txt`), ok = (body: string, status = 200) => new Response(body, { status }), at = "Tue, 01 Dec 2026 10:00:00 GMT";
+  let cut = 1, more = "";
+  const s3 = () => `<?xml version="1.0"?><ListBucketResult><IsTruncated>${more ? "true" : "false"}</IsTruncated>${names.map((n) => `<Contents><Key>${encodeURIComponent(n)}</Key><LastModified>2026-12-01T10:00:00Z</LastModified><ETag>"${n.length}"</ETag><Size>1</Size></Contents>`).join("")}</ListBucketResult>`;
+  const dav = () => `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>${names.map((n) => `<d:response><d:href>/${encodeURIComponent(n)}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1</d:getcontentlength><d:getlastmodified>${at}</d:getlastmodified></d:prop></d:propstat></d:response>`).join("")}</d:multistatus>\n`;
+  const part = (s: string) => s.slice(0, Math.floor(s.length * cut));
+  const disks: [string, Disk][] = [["a bucket", new S3Disk({ endpoint: "https://s3.example", bucket: "b", region: "auto", prefix: "", id: "", secret: "" }, async (m, name) => (m === "GET" && name === null ? ok(part(s3())) : m === "GET" || m === "HEAD" ? ok("", 404) : ok("")))], ["a server", new DavDisk({ url: "https://dav.example/", user: "", password: "" }, async (m, name) => (m === "PROPFIND" && !name ? ok(part(dav()), 207) : m === "PROPFIND" || m === "GET" ? ok("", 404) : ok("", 201)))]];
+  for (const [what, disk] of disks) {
+    cut = 1; more = ""; const p = await Place.open(disk, { device: "S", name: "B", watch: false }), said: string[] = []; p.on((e) => { if (e.type === "notice") said.push(e.text); }); await p.scan(); assert.equal(p.docs.size, 20, what);
+    cut = 0.6; await p.scan(); lose(p); await p.scan(); assert.equal(p.docs.size, 20); assert.equal(p.live().filter((q) => q.lost).length, 0); assert.match(said[0]!, /incomplete/);
+    if (disk instanceof S3Disk) { cut = 1; more = "x"; await assert.rejects(disk.walk(() => {}, () => false), /stopped in the middle/); more = ""; }
+    cut = 1; await p.scan(); assert.match(said[1]!, /is back/); await p.close();
+  }
+});
+
 test("a storage with more in it than a wall can hold shows what fits, says so, and doesn't shuffle", async () => {
   const dir = await fs.mkdtemp(path.join(tmp, "huge-")); for (let i = 0; i < 60; i++) { await fs.mkdir(path.join(dir, `Folder ${i % 6}`), { recursive: true }); await fs.writeFile(path.join(dir, `Folder ${i % 6}`, `File ${i}.txt`), `${i}`); }
   const p = await Place.open(new LocalDisk(dir), { device: "Studio", name: "Archive", watch: false, most: 25 }), said: string[] = []; p.on((e) => { if (e.type === "notice") said.push(e.text); }); await p.scan(); const was = names(p); assert.equal(was.length, 25); assert.equal(p.full, true);
   await p.scan(); lose(p); await p.scan(); assert.deepEqual(names(p), was); assert.equal(said.length, 1); assert.match(said[0]!, /more than 25 files/);
   for (let i = 0; i < 60; i++) if (i % 6) await fs.rm(path.join(dir, `Folder ${i % 6}`, `File ${i}.txt`)); await p.scan(); lose(p); await p.scan(); assert.equal(p.full, false); await p.confirmVanished(); assert.equal(names(p).length, 10); await p.close();
+});
+
+test("a new folder goes where the whole wall says there is room, although only its groups are looked at", async (t) => {
+  const dir = await fs.mkdtemp(path.join(tmp, "room-")), put = async (p: string) => { await fs.mkdir(path.dirname(path.join(dir, p)), { recursive: true }); await fs.writeFile(path.join(dir, p), p); };
+  for (let i = 0; i < 90; i++) await put(`Work/Client ${i % 9}/${i % 4 ? "Letters" : "Plans"}/${i}.${["md", "jpg", "xyz"][i % 3]}`);
+  const p = await Place.open(new LocalDisk(dir), { device: "Studio", name: "Box", watch: false }), sizes = (p as unknown as { sizes: Map<string, { w: number; h: number }> }).sizes; t.after(() => p.close()); await p.scan();
+  const whole = () => { const l = new Lattice(); for (const g of p.groups.values()) l.setGroup(g); for (const d of p.docs.values()) l.setDoc(d); return l.update(); };
+  let seed = 7; const any = (k: number) => (seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) % k;
+  for (let round = 0; round < 12; round++) {
+    // Whatever somebody does with the wall: taller windows, folded ones, others in another group, groups moved and shut.
+    const all = p.live(), gs = [...p.groups.values()].filter((g) => !g.gone);
+    await p.patch(Array.from({ length: 6 }, () => { const d = all[any(all.length)]!, to = all[any(all.length)]!; return { id: d.id, ...[{ rows: 1 + any(9) }, { min: !d.min }, { grp: to.grp, col: to.col, ord: `${to.ord}V` }][any(3)] }; }), [{ id: gs[any(gs.length)]!.id, x: any(80), y: any(80) }, { id: gs[any(gs.length)]!.id, box: ["spines", "spines open", ""][any(3)]! }]);
+    if (round % 3 === 2) { const d = p.live()[any(p.docs.size)]!; await p.remove([d.id]); }
+    const before = whole(), name = `Work/New ${round}/a.md`; await put(name); await p.scan(); const g = p.groups.get(row(p, name).grp)!, me = whole().group(g.id)!;
+    const inside = before.bodies.filter((b) => [...(p as unknown as { inGrp: Map<string, Set<string>> }).inGrp.get(b.id) ?? []].some((id) => p.docs.get(id)!.path.startsWith("Work/"))), at = before.openSpot(Math.min(...inside.map((b) => b.x)), Math.max(...inside.map((b) => b.y + b.h)) + 2, me.w, me.h);
+    assert.deepEqual([g.x, g.y], [at.x, at.y], `round ${round}`); for (const b of whole().bodies) { const s = sizes.get(b.id); if (s) assert.deepEqual([b.name, s.w, s.h], [b.name, b.w, b.h]); }
+  }
+  // Several at once: none of them lands on another, so all of them hang where it is written that they do.
+  for (let i = 0; i < 12; i++) await put(`${i % 2 ? "Work" : "Play"}/Lot ${i}/Part ${i % 3}/b${i}.md`);
+  await p.scan(); const all = whole(); for (const d of p.live()) if (d.path.includes("/Lot ")) { const g = p.groups.get(d.grp)!, b = all.group(g.id)!; assert.deepEqual([d.path, b.x, b.y], [d.path, g.x, g.y]); }
+});
+
+test("while the first files are being hung everything else goes on, and nobody sees half of them", async (t) => {
+  const COUNT = 30_000, dir = await fs.mkdtemp(path.join(tmp, "first-")), disk = new LocalDisk(dir), saved: number[] = []; disk.walk = async (found) => { found(Array.from({ length: COUNT }, (_, i) => ({ path: `Year ${i % 60}/Box ${i % 700}/${i}.md`, size: 9, mtime: 1000 + i, stamp: `s${i}`, key: `k${i}` }))); return { blind: [], drawers: [] }; };
+  const p = await Place.open(disk, { device: "Studio", name: "Box", watch: false, keeper: { load: async () => null, save: async ({ docs }) => { if (docs.length) saved.push(docs.length); } } }), hub = new Hub(() => {}); hub.add(p, "folder", dir, { x: 0, y: 0 }); t.after(() => p.close());
+  // The app is asked for everything all the while, as by a window that opens, and wants to save.
+  let turns = 0; const seen = new Set<number>(), asks = setInterval(() => { if (p.filling) turns++; seen.add(hub.rows().docs.length); void p.flush(); }, 1); try { await p.scan(); } finally { clearInterval(asks); }
+  assert.ok(turns >= 3, `${turns} turns`); assert.deepEqual([...seen].filter((k) => k && k !== COUNT), []); assert.deepEqual(saved.filter((k) => k !== COUNT), []); assert.equal(p.filling, false);
+  await p.flush(); assert.deepEqual(saved, [COUNT]); assert.equal(hub.rows().docs.length, COUNT);
 });
 
 test("an unplugged drive empties nothing and says so once", async () => {
@@ -231,3 +303,27 @@ test("a line that breaks in the middle of a file is asked again, and a save is n
     asked.length = 0; assert.equal((await ask(() => [at, { method: "PUT", body: "new" }])).status, 200); assert.deepEqual(asked, ["PUT"]);
   } finally { server.close(); }
 });
+test("a look at a bucket asks once for each top folder, however many drawers there are, and still sees a suggestion where there was none", async () => {
+  const keys = new Map<string, string>(), asked: string[] = []; let during: (() => Promise<unknown>) | null = null;
+  const send = async (method: string, name: string | null, query: Record<string, string>, _h: Record<string, string>, body?: Uint8Array | null) => {
+    const tag = (k: string) => `"${keys.get(k)!.length}-${k.length}"`;
+    if (name === null) {
+      const at = query.prefix ?? "", dirs = new Set<string>(), files: string[] = []; asked.push(at);
+      for (const k of [...keys.keys()].filter((q) => q.startsWith(at)).sort()) { const i = query.delimiter ? k.indexOf("/", at.length) : -1; if (i >= 0) dirs.add(k.slice(0, i + 1)); else files.push(k); }
+      const answer = new Response(`<ListBucketResult><IsTruncated>false</IsTruncated>${files.map((k) => `<Contents><Key>${encodeURIComponent(k)}</Key><Size>${keys.get(k)!.length}</Size><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>${tag(k)}</ETag></Contents>`).join("")}${[...dirs].map((d) => `<CommonPrefixes><Prefix>${encodeURIComponent(d)}</Prefix></CommonPrefixes>`).join("")}</ListBucketResult>`);
+      if (at === "Top/" && during) { const go = during; during = null; await go(); } return answer;
+    }
+    if (method === "PUT") { keys.set(name, new TextDecoder().decode(body!)); return new Response("", { headers: { etag: tag(name) } }); }
+    if (!keys.has(name)) return new Response(null, { status: 404 }); if (method === "DELETE") { keys.delete(name); return new Response(null, { status: 204 }); }
+    return new Response(method === "HEAD" ? null : keys.get(name)!, { headers: { etag: tag(name), "content-length": String(keys.get(name)!.length) } });
+  };
+  for (let i = 0; i < 60; i++) { keys.set(`Top/F${i}/doc.md`, "salt"); keys.set(`Top/F${i}/.wall/versions/id${i}/1~${"a".repeat(64)}~S`, "v"); }
+  const device = async (name: string) => { const disk = new S3Disk({ endpoint: "https://s3.example", bucket: "b", region: "r", prefix: "", id: "", secret: "" }, send as ConstructorParameters<typeof S3Disk>[1]), place = await Place.open(disk, { device: name, deviceId: name.toLowerCase(), name: "Box", watch: false }), hub = new Hub(() => {}), all = new Proposals(hub, { device: name, deviceId: name.toLowerCase(), changed: () => {} }); hub.add(place, "bucket", "b", { x: 0, y: 0 }); return { place, all, look: async () => { await place.scan(); await all.look(place.id); }, suggest: (p: string) => all.make(place.id, "Ann", false, "tidy", [{ do: "move", doc: place.at(p)!.id, path: p, to: p.replace("doc", "plan") }]) }; };
+  const a = await device("One"), b = await device("Two"); await a.look(); await (a.place as unknown as { share(): Promise<void> }).share(); await b.look(); await b.look(); asked.length = 0; await b.look();
+  assert.equal(b.place.drawers.size, 61); assert.ok(asked.length <= 6, `${asked.length} lists: ${asked.join(" ")}`);
+  await a.suggest("Top/F7/doc.md"); await b.look(); assert.deepEqual(b.all.list().map((s) => s.say), ["tidy"]); asked.length = 0; await b.look(); assert.ok(asked.length <= 7, `${asked.length} lists with one folder that has suggestions`);
+  // Written here while the walk was past that folder already. It mustn't vanish until the next one.
+  during = () => a.suggest("Top/F9/doc.md"); await a.look(); assert.ok([...a.place.asking].includes("Top/F9")); assert.equal(a.all.list().length, 2);
+  asked.length = 0; assert.equal((await b.place.versions(b.place.at("Top/F3/doc.md")!.id)).length, 1); assert.ok(asked.length <= 3, `${asked.length} lists for the earlier versions of one document`); await a.place.close(); await b.place.close();
+});
+

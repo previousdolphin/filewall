@@ -6,7 +6,7 @@ import type { DesktopStore } from "../stores/desktop.ts";
 import type { Wall } from "../wall.ts";
 import { ago } from "./when.ts";
 
-const LEVELS = [["Only look", "They can read and search what is on the wall, and show you a look."], ["Ask me first", "They can suggest changes. You see each one and say yes or no, now or later."], ["Change files", "They can write, move and rename without asking."]] as const;
+const LEVELS = [["Only look", "They can read and search what is on the wall, take you to a document, and show you a new look that you can keep or not."], ["Ask me first", "They can suggest changes. You say yes or no, and changes to files wait until you do."], ["Change files", "They can write, move and rename without asking."]] as const;
 
 export function AgentsPanel({ wall }: { wall: Wall }) {
   const desk = (wall.store as DesktopStore).bridge, [a, setA] = useState<(AgentsNow & { ways: Way[] }) | null>(null), [way, setWay] = useState("claude"), [busy, setBusy] = useState(false);
@@ -46,7 +46,7 @@ export function AgentsPanel({ wall }: { wall: Wall }) {
       {wall.suggested.length > 0 && <section><h3>Waiting for you</h3><p>{wall.suggested.length === 1 ? "One change is suggested." : `${wall.suggested.length} changes are suggested.`}</p><div className="row"><button type="button" className="main" onClick={() => { wall.panel = { kind: "suggestions" }; wall.bump(); }}>Look at {wall.suggested.length === 1 ? "it" : "them"}</button></div></section>}
       {(a.on || a.log.length > 0) && <section>
         <h3>What they did</h3>
-        {a.log.length ? <ol className="log">{a.log.map((e) => <li key={e.n}><span>{e.say}<small>{e.by}, {ago(e.at).replace(/^(Today|Yesterday)/, (s) => s.toLowerCase())}{e.undone ? ", undone" : ""}</small></span>{e.can && <button type="button" className="link" disabled={busy} aria-label={`Undo: ${e.say}`} onClick={() => say(desk.call("undoAgent", e.n))}>Undo</button>}</li>)}</ol> : <p>Nothing yet. Every change is listed here, and you can take it back.</p>}
+        {a.log.length ? <ol className="log">{a.log.map((e) => <li key={e.n}><span>{e.say}<small>{e.by}, {ago(e.at).replace(/^(Today|Yesterday)/, (s) => s.toLowerCase())}{e.undone ? ", undone" : ""}</small></span>{e.can && <button type="button" className="link" disabled={busy} aria-label={`Undo: ${e.say}`} onClick={() => say(desk.call("undoAgent", e.n))}>Undo</button>}</li>)}</ol> : <p>Nothing yet. Every change is listed here. Changes to files can be undone here, and changes to the wall with Undo on the wall.</p>}
       </section>}
     </>
   );

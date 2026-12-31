@@ -17,7 +17,7 @@ test("a storage with 200,000 files opens", async () => {
   const dir = await mkdtemp(join(tmpdir(), "many-"));
   try {
     const disk = new LocalDisk(dir), list: Entry[] = Array.from({ length: COUNT }, (_, i) => ({ path: path(i), size: 100, mtime: 1000 + i, stamp: `s${i}`, key: `k${i}` }));
-    disk.walk = async (found) => { found(list); return { blind: [] }; };
+    disk.walk = async (found) => { found(list); return { blind: [], drawers: [] }; };
     const p = await Place.open(disk, { device: "Test", name: "Many", watch: false });
     await p.scan();
     assert.equal(p.live().length, COUNT);

@@ -14,6 +14,7 @@ import { SuggestionsPanel } from "./suggestions.tsx";
 import { InsightsPanel } from "./insights.tsx";
 import { LookPanel } from "./looks.tsx";
 import { ShapePanel } from "./shapes.tsx";
+import { PeoplePanel, SharedPanel, SharePanel } from "./share.tsx";
 import { StoragePanel } from "./storage.tsx";
 import { ago } from "./when.ts";
 
@@ -28,11 +29,11 @@ function Open({ wall, p }: { wall: Wall; p: NonNullable<Wall["panel"]> }) {
   // The keyboard goes into the panel, and back to where it was.
   const head = useRef<HTMLHeadingElement>(null), close = () => { wall.panel = null; wall.bump(); };
   useEffect(() => { const was = document.activeElement as HTMLElement | null; head.current?.focus({ preventScroll: true }); return () => { if (was?.isConnected && (!document.activeElement || document.activeElement === document.body)) was.focus({ preventScroll: true }); }; }, []);
-  const title = p.kind === "versions" ? "Earlier versions" : p.kind === "sync" ? "Cloud" : p.kind === "storage" ? "Storage" : p.kind === "look" ? "Look" : p.kind === "agents" ? "Agents" : p.kind === "suggestions" ? "Suggestions" : p.kind === "shape" ? "Shape" : p.kind === "area" ? (wall.groups.get(p.id)?.name || "This group") : p.kind === "insights" ? "What’s here" : matchMedia("(pointer: coarse)").matches ? "How it works" : "Shortcuts";
+  const title = p.kind === "versions" ? "Earlier versions" : p.kind === "sync" ? "Cloud" : p.kind === "storage" ? "Storage" : p.kind === "look" ? "Look" : p.kind === "agents" ? "Agents" : p.kind === "suggestions" ? "Suggestions" : p.kind === "shape" ? "Shape" : p.kind === "share" ? "Share a view" : p.kind === "shared" ? "This view" : p.kind === "people" ? "Is one of these you?" : p.kind === "area" ? (wall.groups.get(p.id)?.name || "This group") : p.kind === "insights" ? "What’s here" : matchMedia("(pointer: coarse)").matches ? "How it works" : "Shortcuts";
   return (
     <aside ref={box} className="panel" data-ui aria-label={title} onKeyDown={(e) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); close(); } }}>
       <h2 ref={head} tabIndex={-1}>{title}<button type="button" aria-label="Close" onClick={close}><Icon name="close" /></button></h2>
-      {p.kind === "versions" ? <Versions key={p.id} wall={wall} id={p.id} /> : p.kind === "area" ? <AreaPanel key={p.id} wall={wall} id={p.id} /> : p.kind === "sync" ? <Cloud wall={wall} /> : p.kind === "storage" ? <StoragePanel wall={wall} /> : p.kind === "look" ? <LookPanel wall={wall} /> : p.kind === "agents" ? <AgentsPanel wall={wall} /> : p.kind === "suggestions" ? <SuggestionsPanel wall={wall} /> : p.kind === "shape" ? <ShapePanel wall={wall} /> : p.kind === "insights" ? <InsightsPanel wall={wall} /> : <Help />}
+      {p.kind === "versions" ? <Versions key={p.id} wall={wall} id={p.id} /> : p.kind === "area" ? <AreaPanel key={p.id} wall={wall} id={p.id} /> : p.kind === "sync" ? <Cloud wall={wall} /> : p.kind === "storage" ? <StoragePanel wall={wall} /> : p.kind === "look" ? <LookPanel wall={wall} /> : p.kind === "share" ? <SharePanel wall={wall} /> : p.kind === "shared" ? <SharedPanel wall={wall} /> : p.kind === "people" ? <PeoplePanel key={p.part} wall={wall} part={p.part} /> : p.kind === "agents" ? <AgentsPanel wall={wall} /> : p.kind === "suggestions" ? <SuggestionsPanel wall={wall} /> : p.kind === "shape" ? <ShapePanel wall={wall} /> : p.kind === "insights" ? <InsightsPanel wall={wall} /> : <Help />}
     </aside>
   );
 }
@@ -99,11 +100,11 @@ function Cloud({ wall }: { wall: Wall }) {
   return (
     <form onSubmit={(e) => void go(e)}>
       <p>Keep this wall in the cloud as well, and it opens in any browser and on your other computers. Your files stay where they are either way.</p>
-      <label>Address of your cloud<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="filewall.yourname.workers.dev" autoCapitalize="off" spellCheck={false} required /></label>
+      <label>Address of your cloud<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="wall.example.com" autoCapitalize="off" spellCheck={false} required /></label>
       <label>Key<input type="password" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" required /></label>
       {wrong && <p className="wrong" role="alert">{wrong}</p>}
       <button type="submit" className="main" disabled={busy}>{busy ? "Connecting" : "Start syncing"}</button>
-      <p className="fine">You get both when you set up your own cloud on Cloudflare. How to do that is on filewall.placeright.now.</p>
+      <p className="fine">You get both when you set up your own cloud. It runs with almost any host, or on a computer at home. How to do that is on filewall.placeright.now.</p>
     </form>
   );
 }
@@ -111,14 +112,16 @@ function Cloud({ wall }: { wall: Wall }) {
 function Help() {
   const c = mac ? "⌘" : "Ctrl+", [wheel, setWheel] = useState<WheelIs>(wheelIs());
   const touch = matchMedia("(pointer: coarse)").matches, rows: [string, string][] = touch ? [
-    ["Zoom", "Pinch"], ["Move around", "Drag"], ["Step into a page", "Tap it"], ["Back to the wall", "Pinch out, or tap beside it"], ["Everything else", "Press and hold"], ["Move a window", "Drag its title"], ["Rename", "Tap its title twice"],
+    ["Zoom", "Pinch"], ["Move around", "Drag"], ["Step into a page", "Tap it"], ["Back to the wall", "Pinch out, or tap beside it"], ["Move a window", "Drag its title"], ["Rename", "Tap its title twice"], ["Wall or list", "As a list, in the menu beside Find"], ["Select several", "In the list: hold one, then tap others"], ["Everything else", "Press and hold"],
   ] : [
     ["Zoom", "Scroll wheel, or pinch"], ["Move around", "Drag, or two fingers"], ["Step into a page", "Click it"], ["Back to the wall", "Esc"], ["Whole wall", "0"], ["Actual size", "1"], ["Zoom to an area", "Z and drag"],
-    ["Find on every page", `${c}F`], ["Next match", "Enter"], ["Select several", "Shift and drag"], ["Move a window", "Drag its title"], ["Next window", "Arrow keys"], ["Group", `${c}G`], ["Unfold or fold", "U"], ["Minimize", "M"], ["Rename", "Double-click its title"], ["New document", "N"], ["Undo a move", `${c}Z`],
+    ["Find on every page", `${c}F`], ["Next match", "Enter"], ["Wall or list", "L"], ["Select several", "Shift and drag"], ["Move a window", "Drag its title"], ["Next window", "Arrow keys"], ["Next page, in a PDF", "Left and right"], ["Select one", "Click its title"], ["Group the selected", `${c}G`], ["Unfold or fold them", "U"], ["Minimize them", "M"], ["Rename", "Double-click its title"], ["New document", "N"], ["Undo a move", `${c}Z`], ["Everything else", "Right-click"],
   ];
   return (
     <>
       <dl className="keys">{rows.map(([a, b]) => <div key={a}><dt>{a}</dt><dd>{b}</dd></div>)}</dl>
+      <h3>What Find understands</h3>
+      <dl className="keys">{([["Both words, in any order", "salt harbour"], ["Exactly that", "\"salt harbour\""], ["Either", "salt OR pepper"], ["Without a word", "salt -draft"], ["A regular expression", "/PO-\\d{4,6}/"], ["The same, capitals or not", "/po-\\d+/i"], ["In a folder", "in:Contracts"], ["Of a kind", "kind:pdf"], ["By name only", "name:offer"], ["By time", "after:2025-03  before:2026  changed:30d"]] as const).map(([a, b]) => <div key={a}><dt>{a}</dt><dd><kbd>{b}</kbd></dd></div>)}</dl>
       {!touch && <fieldset><legend>Scrolling over the wall</legend>
         {([["auto", "Mouse wheel zooms, trackpad moves"], ["zoom", "Always zooms"], ["pan", "Always moves"]] as const).map(([v, t]) => <label key={v} className="pick"><input type="radio" name="wheel" checked={wheel === v} onChange={() => { setWheelIs(v); setWheel(v); }} />{t}</label>)}
       </fieldset>}

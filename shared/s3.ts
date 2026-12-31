@@ -1,7 +1,7 @@
 // A bucket: Amazon S3, Cloudflare R2, Backblaze B2, Wasabi, MinIO and everything else that speaks S3.
-import { Changed, type Disk, DRAWER, type Entry, folderIs, type Note, sha256 } from "./disk.ts";
-import { addressOf, ask, NetError, tag, tags, together } from "./net.ts";
-import { baseOf, isNoise, join } from "./paths.ts";
+import { Changed, type Disk, DRAWER, type Entry, folderIs, inDrawer, type Note, sha256 } from "./disk.ts";
+import { addressOf, ask, NetError, tag, tags, together, whole } from "./net.ts";
+import { baseOf, dirOf, isNoise } from "./paths.ts";
 
 /** Carries one request to the storage. In the web app this goes by way of the server, which holds the key. */
 export type Send = (method: string, name: string | null, query: Record<string, string>, headers: Record<string, string>, body?: Uint8Array) => Promise<Response>;
@@ -56,40 +56,56 @@ export class S3Disk implements Disk {
 
   private entry(key: string, size: number, mtime: number, tagged: string): Entry { return { path: key, size, mtime, stamp: tagged || `${size.toString(36)}-${mtime.toString(36)}` }; }
   private async page(prefix: string, flat: boolean, token: string | null): Promise<{ files: Entry[]; dirs: string[]; next: string | null }> {
-    const xml = await (await this.call("GET", null, { query: { "list-type": "2", "encoding-type": "url", prefix: this.base + prefix, ...(flat ? {} : { delimiter: "/" }), ...(token ? { "continuation-token": token } : {}) } })).text(), name = (s: string | null) => decodeURIComponent((s ?? "").replace(/\+/g, " ")).slice(this.base.length);
+    const xml = whole(await (await this.call("GET", null, { query: { "list-type": "2", "encoding-type": "url", prefix: this.base + prefix, ...(flat ? {} : { delimiter: "/" }), ...(token ? { "continuation-token": token } : {}) } })).text(), "ListBucketResult"), name = (s: string | null) => decodeURIComponent((s ?? "").replace(/\+/g, " ")).slice(this.base.length);
+    const next = tag(xml, "IsTruncated") === "true" ? tag(xml, "NextContinuationToken") : null;
+    if (!next && tag(xml, "IsTruncated") === "true") throw new NetError(502, "the list of files stopped in the middle");
     const files = tags(xml, "Contents").map((c) => this.entry(name(tag(c, "Key")), Number(tag(c, "Size")), Date.parse(tag(c, "LastModified") ?? "") || 0, etag(tag(c, "ETag")))).filter((e) => e.path && !e.path.endsWith("/"));
-    return { files, dirs: tags(xml, "CommonPrefixes").map((c) => name(tag(c, "Prefix")).replace(/\/$/, "")), next: tag(xml, "IsTruncated") === "true" ? tag(xml, "NextContinuationToken") : null };
+    return { files, dirs: tags(xml, "CommonPrefixes").map((c) => name(tag(c, "Prefix")).replace(/\/$/, "")), next };
   }
 
   // ── Looking ───────────────────────────────────────────────────────────────
 
-  async walk(found: (files: Entry[]) => void, stop: () => boolean): Promise<{ blind: string[] }> {
-    const bundles = new Map<string, Entry[]>(), queue: string[] = [];
+  async walk(found: (files: Entry[]) => void, stop: () => boolean): Promise<{ blind: string[]; drawers: string[] }> {
+    const bundles = new Map<string, Entry[]>(), queue: string[] = [], drawers = new Set<string>(), homes = new Map<string, Set<string>>();
+    this.wrote = [];
     // A listing comes in order, a thousand at a time. Taking the top folders side by side is much faster.
-    for (let token: string | null = null; ; ) { const p = await this.page("", false, token); found(p.files.filter((e) => !isNoise(e.path))); for (const d of p.dirs) if (folderIs(d) !== "skip") queue.push(`${d}/`); token = p.next; if (!token) break; }
+    for (let token: string | null = null; ; ) { const p = await this.page("", false, token); found(p.files.filter((e) => !isNoise(e.path))); for (const d of p.dirs) if (d === DRAWER) drawers.add(""); else if (folderIs(d) !== "skip") queue.push(`${d}/`); token = p.next; if (!token) break; }
+    const blind: string[] = [];
     await together(queue, 8, async (prefix) => {
-      for (let token: string | null = null; !stop(); ) {
+      // A key can be good for some of the folders only. Then the others are closed, and the rest is as always.
+      try { for (let token: string | null = null; !stop(); ) {
         const p = await this.page(prefix, true, token), out: Entry[] = [];
         for (const e of p.files) {
           const parts = e.path.split("/"), at = parts.slice(0, -1).findIndex((d) => folderIs(d) !== "open");
           if (at < 0) { if (!isNoise(parts.at(-1)!)) out.push(e); continue; }
+          if (parts[at] === DRAWER) {
+            const home = parts.slice(0, at).join("/"), dir = parts.slice(at + 1, -1).join("/");
+            drawers.add(home); (homes.get(dir) ?? homes.set(dir, new Set()).get(dir)!).add(home);
+          }
           if (folderIs(parts[at]!) !== "one") continue;
           const name = parts.slice(0, at + 1).join("/");
           (bundles.get(name) ?? bundles.set(name, []).get(name)!).push(e);
         }
         found(out);
         if (!(token = p.next)) break;
-      }
+      } } catch (e) { if (!(e instanceof NetError) || e.status !== 403) throw e; blind.push(prefix.slice(0, -1)); }
     }, stop);
     if (bundles.size) found([...bundles].map(([path, all]) => asOne(path, all)));
-    return { blind: [] };
+    this.homes = stop() ? null : homes;
+    for (const [home, dir] of this.wrote) this.homes?.get(dir)?.add(home) ?? this.homes?.set(dir, new Set([home]));
+    return { blind, drawers: [...drawers] };
   }
-  async look(dir: string): Promise<{ files: Entry[]; dirs: string[] } | null> {
+  /** By what is in the drawers: the folders whose drawers have it. A walk sees all names anyway, so nobody has to ask in every folder. */
+  private homes: Map<string, Set<string>> | null = null;
+  /** What was put in a drawer from here since the last walk began. The walk may have been past that folder already. */
+  private wrote: [home: string, dir: string][] = [];
+  private touch(home: string, name: string): void { const dir = dirOf(name); this.wrote.push([home, dir]); if (this.homes) (this.homes.get(dir) ?? this.homes.set(dir, new Set()).get(dir)!).add(home); }
+  async look(dir: string): Promise<{ files: Entry[]; dirs: string[]; drawer: boolean } | null> {
     const files: Entry[] = [], dirs: string[] = [];
     for (let token: string | null = null; ; ) { const p = await this.page(dir ? `${dir}/` : "", false, token); for (const f of p.files) files.push(f); for (const d of p.dirs) dirs.push(d); if (!(token = p.next)) break; }
     if (dir && !files.length && !dirs.length) return null;
     const ones = await Promise.all(dirs.filter((d) => folderIs(baseOf(d)) === "one").map(async (d) => asOne(d, await this.inside(d))));
-    return { files: [...files.filter((e) => !isNoise(baseOf(e.path))), ...ones], dirs: dirs.map(baseOf).filter((d) => folderIs(d) === "open") };
+    return { files: [...files.filter((e) => !isNoise(baseOf(e.path))), ...ones], dirs: dirs.map(baseOf).filter((d) => folderIs(d) === "open"), drawer: dirs.some((d) => baseOf(d) === DRAWER) };
   }
   async inside(path: string): Promise<Entry[]> { const out: Entry[] = []; for (let token: string | null = null; ; ) { const p = await this.page(`${path}/`, true, token); for (const f of p.files) out.push(f); if (!(token = p.next)) return out; } }
   private of(path: string, r: Response): Entry { return this.entry(path, Number(r.headers.get("content-length") ?? 0), Date.parse(r.headers.get("last-modified") ?? "") || Date.now(), etag(r.headers.get("etag"))); }
@@ -100,8 +116,10 @@ export class S3Disk implements Disk {
   async read(path: string): Promise<{ bytes: Uint8Array; entry: Entry }> { const r = await this.call("GET", path), bytes = new Uint8Array(await r.arrayBuffer()); return { bytes, entry: { ...this.of(path, r), size: bytes.length } }; }
   async write(path: string, bytes: Uint8Array, was: string | null): Promise<Entry> {
     // Some servers ignore the condition without saying so, so it is asked first as well.
-    if (((await this.stat(path))?.stamp ?? null) !== was) throw new Changed();
-    const r = await this.call("PUT", path, { body: bytes, headers: { "content-type": "application/octet-stream", ...(this.polite ? (was === null ? { "if-none-match": "*" } : { "if-match": `"${was}"` }) : {}) }, ok: [404, 409, 412, 501] });
+    // A key that may not list the files gets a refusal instead of "not there". For a new file that has to do.
+    const h = await this.call("HEAD", path, { ok: was === null ? [403, 404] : [404] }), there = h.ok ? this.of(path, h) : null;
+    if ((there?.stamp ?? null) !== was) throw new Changed();
+    const r = await this.call("PUT", path, { body: bytes, headers: { "content-type": (there && h.headers.get("content-type")) || "application/octet-stream", ...Object.fromEntries([...h.headers].filter(([k]) => there && k.startsWith("x-amz-meta-"))), ...(this.polite ? (was === null ? { "if-none-match": "*" } : { "if-match": `"${was}"` }) : {}) }, ok: [404, 409, 412, 501] });
     if (this.polite && r.status === 501) { this.polite = false; return this.write(path, bytes, was); }
     if (!r.ok) throw new Changed();
     return this.entry(path, bytes.length, Date.now(), etag(r.headers.get("etag")));
@@ -111,14 +129,19 @@ export class S3Disk implements Disk {
     if (/<Error>/.test(xml)) throw new Error(tag(xml, "Message") ?? "the copy failed"); // this one can fail with a cheerful 200
   }
   async move(from: string, to: string): Promise<Entry> { await this.copy(from, to); await this.call("DELETE", from); return (await this.stat(to))!; }
-  async trash(path: string): Promise<void> { await this.copy(path, `${DRAWER}/trash/${Date.now()} ${baseOf(path)}`); await this.call("DELETE", path); }
+  async trash(path: string): Promise<void> { await this.copy(path, inDrawer(dirOf(path), `trash/${Date.now()} ${baseOf(path)}`)); await this.call("DELETE", path); }
 
+  readonly flat = true;
   notes = {
-    list: async (dir: string): Promise<Note[]> => { const out: Note[] = [], at = `${DRAWER}/${dir}/`; for (let token: string | null = null; ; ) { const p = await this.page(at, false, token); for (const f of p.files) out.push({ name: f.path.slice(at.length), stamp: f.stamp }); if (!(token = p.next)) return out; } },
-    read: async (name: string): Promise<Uint8Array | null> => { const r = await this.call("GET", join(DRAWER, name), { ok: [404] }); return r.status === 404 ? null : new Uint8Array(await r.arrayBuffer()); },
-    write: async (name: string, bytes: Uint8Array): Promise<void> => { await this.call("PUT", join(DRAWER, name), { body: bytes, headers: { "content-type": "application/octet-stream" } }); },
-    remove: async (name: string): Promise<void> => { await this.call("DELETE", join(DRAWER, name), { ok: [404] }); },
-    copy: async (path: string, name: string): Promise<void> => { await this.copy(path, join(DRAWER, name)); },
+    homes: (dir: string): string[] | null => (this.homes ? [...(this.homes.get(dir) ?? [])] : null),
+    list: async (dir: string, home = ""): Promise<Note[]> => { const out: Note[] = [], at = `${inDrawer(home, dir)}/`; for (let token: string | null = null; ; ) { const p = await this.page(at, false, token); for (const f of p.files) out.push({ name: f.path.slice(at.length), stamp: f.stamp, size: f.size }); if (!(token = p.next)) return out; } },
+    read: async (name: string, home = ""): Promise<Uint8Array | null> => { const r = await this.call("GET", inDrawer(home, name), { ok: [404] }); return r.status === 404 ? null : new Uint8Array(await r.arrayBuffer()); },
+    write: async (name: string, bytes: Uint8Array, home = "", fresh = false): Promise<string | void> => {
+      this.touch(home, name);
+      return fresh ? (await this.write(inDrawer(home, name), bytes, null)).stamp : etag((await this.call("PUT", inDrawer(home, name), { body: bytes, headers: { "content-type": "application/octet-stream" } })).headers.get("etag")) || undefined;
+    },
+    remove: async (name: string, home = ""): Promise<void> => { await this.call("DELETE", inDrawer(home, name), { ok: [404] }); },
+    copy: async (path: string, name: string, home = ""): Promise<void> => { this.touch(home, name); await this.copy(path, inDrawer(home, name)); },
   };
 }
 

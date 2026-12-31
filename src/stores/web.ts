@@ -1,10 +1,11 @@
+import { named } from "../../shared/merge.ts";
 import { arrange, justBelow, Lattice, roomFor, ROWS_PER_PAGE, shaped } from "../../shared/lattice.ts";
 import { randomId as newId, sha256 } from "../../shared/disk.ts";
 import { cleanPath, copyPath, dirOf, freePath } from "../../shared/paths.ts";
 import { skims } from "../../shared/skim.ts";
 import type { Changes, Doc, Group, GroupPatch, Lent, Meta, MetaPatch, Place, Version } from "../../shared/types.ts";
 import { Reading } from "./reading.ts";
-import type { Found, Look, Part, Store, StoreEvent, SyncState, WallInfo, Written } from "./store.ts";
+import type { Answer, Left, Look, Part, Store, StoreEvent, SyncState, WallInfo, Written } from "./store.ts";
 
 export class SignInNeeded extends Error {}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -22,8 +23,12 @@ export class WebStore implements Store {
   private groups = new Map<string, Group>();
   private name = "";
   private cursor = 0;
+  /** Which cloud this is. If it is another one than before, it was emptied or put back from a backup, and what it says now is all there is. */
+  private epoch = "";
+  private lost = false;
   private listeners = new Set<(e: StoreEvent) => void>();
-  private unsent = { docs: new Set<string>(), groups: new Set<string>() };
+  /** What the cloud hasn't heard yet. For a document it is the name the cloud has for it. */
+  private unsent = { docs: new Map<string, string>(), groups: new Set<string>() };
   private saves = 0;
   private sync: SyncState = { state: "busy", pending: 0, at: 0 };
   private clock = 0;
@@ -66,7 +71,14 @@ export class WebStore implements Store {
 
   async read(id: string): Promise<{ bytes: Uint8Array; stamp: string }> { const { hash } = this.docs.get(id)!; return { bytes: await this.file(hash), stamp: hash }; }
   // The desktop app leaves what it has read in the cloud. So does this one, for what is written or shown here.
-  async find(q: string): Promise<Found[]> { return (await (await this.call("GET", `/find?q=${encodeURIComponent(q)}`, { first: true })).json()) as Found[]; }
+  // Every tab counts its questions, so that a newer one stops the one before it in the cloud too.
+  private asker = newId();
+  private asked = 0;
+  async find(q: string, parts: Left[], stop?: AbortSignal): Promise<Answer[]> {
+    const r = await this.call("POST", "/find", { json: { q, parts, by: this.asker, n: ++this.asked }, first: true, stop, ok: [409] });
+    if (r.status === 409) throw new DOMException("A newer question took the place of this one.", "AbortError");
+    return [(await r.json()) as Answer];
+  }
   async looks(ids: string[]): Promise<Look[]> { const out: Look[] = []; for (let i = 0; i < ids.length; i += 1000) out.push(...((await (await this.call("POST", "/looks", { json: ids.slice(i, i + 1000) })).json()) as Look[])); return out; }
   keepLook(id: string, stamp: string, look: Omit<Look, "id">): void { void this.lend([{ id, hash: stamp, ...look, text: "" }]).catch(() => {}); }
   private async lend(list: Lent[]): Promise<void> { await this.call("POST", "/skims", { json: list }); }
@@ -77,7 +89,7 @@ export class WebStore implements Store {
 
   /** Keeps trying until the cloud has it. The tab warns before closing while anything is still on its way. */
   async write(id: string, bytes: Uint8Array, base: string): Promise<Written> {
-    const hash = await sha256(bytes);
+    const hash = await sha256(bytes), at = Date.now(); // it may take a while until it gets through
     this.saves++;
     this.set({ state: "busy", pending: this.saves });
     try {
@@ -86,7 +98,9 @@ export class WebStore implements Store {
         if (d && !d.gone && d.hash === hash) return { id, stamp: hash };
         if (!d || d.gone || d.hash !== base) return await this.keepCopy(id, bytes, hash);
         try {
-          const r = await this.call("PUT", `/docs/${id}?base=${d.rev}&hash=${hash}`, { body: bytes, ok: [409] });
+          const r = await this.call("PUT", `/docs/${id}?base=${d.rev}&hash=${hash}&at=${at}`, { body: bytes, ok: [409, 410] });
+          // The cloud doesn't know this document any more. Once it has been asked what it does know, this is saved as a new one.
+          if (r.status === 410) { this.lost = true; await this.pull(); if (this.lost) throw new HttpError(503, "It can't be asked right now."); continue; }
           const row = { ...((await r.json()) as Doc) };
           row.stamp = row.hash;
           this.take([row], []);
@@ -94,7 +108,7 @@ export class WebStore implements Store {
           this.learn(id, row.path, bytes, hash);
           return { id, stamp: hash };
         } catch (e) {
-          if (e instanceof SignInNeeded || (e instanceof HttpError && e.status < 500)) throw e;
+          if (e instanceof SignInNeeded || (e instanceof HttpError && e.status < 500 && e.status !== 425)) throw e; // 425: just now it can't take exactly this, but it will in a moment
           this.set({ state: "offline", pending: this.saves, error: "Can't reach the cloud. Keep this tab open: your edits are here and will be saved when it's back." });
           await sleep(Math.min(20_000, 1500 * 2 ** Math.min(n, 4)));
         }
@@ -106,12 +120,13 @@ export class WebStore implements Store {
   }
 
   private async keepCopy(id: string, bytes: Uint8Array, hash: string): Promise<Written> {
-    const d = this.docs.get(id), spot = d && justBelow(this.live().filter((q) => q.grp === d.grp), id);
+    const d = this.docs.get(id), spot = d && this.groups.has(d.grp) && justBelow(this.live().filter((q) => q.grp === d.grp), id);
     const made = await this.create(copyPath(d?.path ?? "Recovered.docx", "your edits", new Date()), bytes, spot ? { ...spot, rows: d!.rows, fit: d!.fit, min: false, ...shaped(d!) } : null);
     return { id: made.id, stamp: hash, copied: made.path };
   }
 
-  async create(path: string, bytes: Uint8Array, place: Place | null): Promise<Doc> {
+  /** `at` is the date the file has where it comes from. */
+  async create(path: string, bytes: Uint8Array, place: Place | null, _part?: string, at = Date.now()): Promise<Doc> {
     const live = this.live(), p = freePath(cleanPath(path, this.known), new Set(live.map((d) => d.path.toLowerCase())));
     const id = newId(), hash = await sha256(bytes), groups: Group[] = [];
     if (!place) {
@@ -131,7 +146,7 @@ export class WebStore implements Store {
     if (home) groups.push({ ...home, gone: false, lt: this.now(home.lt) });
     if (groups.length) await this.call("POST", "/meta", { json: { docs: [], groups } });
     const meta: Omit<Meta, "id"> = { path: p, ...place, lt: this.now() };
-    const row = (await (await this.call("PUT", `/docs/${id}?base=0&hash=${hash}`, { body: bytes, headers: { "x-wall-meta": encodeURIComponent(JSON.stringify(meta)) } })).json()) as Doc;
+    const row = (await (await this.call("PUT", `/docs/${id}?base=0&hash=${hash}&at=${Math.floor(at)}`, { body: bytes, headers: { "x-wall-meta": encodeURIComponent(JSON.stringify(meta)) } })).json()) as Doc;
     this.take([{ ...shaped(place), ...row }], groups);
     this.learn(row.id, row.path, bytes, hash);
     return row;
@@ -146,7 +161,7 @@ export class WebStore implements Store {
       if (!d) continue;
       let path = d.path;
       if (m.path && m.path !== d.path) { taken.delete(d.path.toLowerCase()); path = freePath(cleanPath(m.path, this.known), taken); taken.add(path.toLowerCase()); }
-      ds.push({ ...d, ...m, shape: d.shape, ...shaped(m), path, lt: this.now(d.lt) }); this.unsent.docs.add(m.id);
+      ds.push({ ...d, ...m, shape: d.shape, ...shaped(m), path, lt: this.now(d.lt) }); if (!this.unsent.docs.has(m.id)) this.unsent.docs.set(m.id, d.path);
     }
     for (const g of gs) this.groups.set(g.id, g);
     for (const d of ds) this.docs.set(d.id, d);
@@ -158,14 +173,16 @@ export class WebStore implements Store {
   }
 
   private async sendMeta(): Promise<void> {
-    const ids = [...this.unsent.docs], gids = [...this.unsent.groups];
+    const ids = [...this.unsent.docs.keys()], gids = [...this.unsent.groups];
     if (!ids.length && !gids.length) return;
     try {
-      const docs = ids.map((i) => this.docs.get(i)!).map(({ id, path, grp, col, ord, rows, fit, min, lt, shape }): Meta => ({ id, path, grp, col, ord, rows, fit, min, lt, ...shaped({ shape }) })), groups = gids.map((i) => this.groups.get(i)!);
+      const docs = ids.map((i) => this.docs.get(i)!).map(({ id, path, grp, col, ord, rows, fit, min, lt, shape }): Meta => ({ id, path, grp, col, ord, rows, fit, min, lt, ...shaped({ shape }), was: this.unsent.docs.get(id) })), groups = gids.map((i) => this.groups.get(i)!);
       await this.call("POST", "/meta", { json: { docs, groups } });
-      for (const d of docs) if (this.docs.get(d.id)!.lt === d.lt) this.unsent.docs.delete(d.id);
-      for (const g of groups) if (this.groups.get(g.id)!.lt === g.lt) this.unsent.groups.delete(g.id);
+      for (const d of docs) { const now = this.docs.get(d.id); if (!now || now.lt === d.lt) this.unsent.docs.delete(d.id); else if (this.unsent.docs.has(d.id)) this.unsent.docs.set(d.id, d.path); }
+      for (const g of groups) { const now = this.groups.get(g.id); if (!now || now.lt === g.lt) this.unsent.groups.delete(g.id); }
       if (!this.saves) this.set({ state: "ok", at: Date.now() });
+      // Moved again meanwhile.
+      if (this.unsent.docs.size || this.unsent.groups.size) { clearTimeout(this.metaTimer); this.metaTimer = window.setTimeout(() => void this.sendMeta(), 250); }
     } catch {
       this.set({ state: "offline", error: "Can't reach the cloud. Moves you make will be saved when it's back." });
       clearTimeout(this.metaTimer);
@@ -185,7 +202,7 @@ export class WebStore implements Store {
 
   /** Their contents are still in the cloud, but nothing lists them. They come back as new documents. */
   async putBack(docs: Doc[]): Promise<void> {
-    for (const d of docs) await this.create(d.path, await this.file(d.hash), this.groups.has(d.grp) ? { grp: d.grp, col: d.col, ord: d.ord, rows: d.rows, fit: d.fit, min: d.min, ...shaped(d) } : null);
+    for (const d of docs) await this.create(d.path, await this.file(d.hash), this.groups.has(d.grp) ? { grp: d.grp, col: d.col, ord: d.ord, rows: d.rows, fit: d.fit, min: d.min, ...shaped(d) } : null, undefined, d.at);
   }
 
   async versions(id: string): Promise<Version[]> { return (await (await this.call("GET", `/docs/${id}/versions`)).json()) as Version[]; }
@@ -193,9 +210,16 @@ export class WebStore implements Store {
   syncNow() { void this.pull(); }
 
   private take(docs: Doc[], groups: Group[]): void {
-    const ds = docs.filter((d) => { const m = this.docs.get(d.id); if (!m) return true; return d.rev > m.rev || d.gone !== m.gone || d.lt > m.lt || (d.lt !== m.lt && !this.unsent.docs.has(d.id)); })
-      // A move made here a moment ago stands until the cloud has heard about it.
-      .map((d) => { const m = this.docs.get(d.id); return m && m.lt > d.lt && this.unsent.docs.has(d.id) ? { ...shaped(d), ...d, path: m.path, grp: m.grp, col: m.col, ord: m.ord, rows: m.rows, fit: m.fit, min: m.min, lt: m.lt, ...shaped(m) } : { ...(m ? shaped(m) : {}), ...d }; }); // an older cloud says nothing about shapes, and that takes none away
+    const ds = docs.filter((d) => { const m = this.docs.get(d.id), was = this.unsent.docs.get(d.id); return !m || d.rev > m.rev || d.gone !== m.gone || d.lt > m.lt || (was === undefined ? d.lt !== m.lt || d.path !== m.path : d.path !== was); })
+      .map((d) => {
+        const m = this.docs.get(d.id), was = this.unsent.docs.get(d.id), all = { ...(m ? shaped(m) : {}), ...d }; // an older cloud says nothing about shapes, and that takes none away
+        if (!m || was === undefined) return all;
+        // What was done here a moment ago stands until the cloud has heard about it. The name and the place are two questions.
+        const later = m.lt > d.lt, path = named(was, m.path, d.path, later);
+        if (!later && path === d.path) { this.unsent.docs.delete(d.id); return all; }
+        this.unsent.docs.set(d.id, d.path);
+        return later ? { ...shaped(d), ...d, path, grp: m.grp, col: m.col, ord: m.ord, rows: m.rows, fit: m.fit, min: m.min, lt: m.lt, ...shaped(m) } : { ...all, path, lt: this.now(d.lt) };
+      });
     const gs = groups.filter((g) => { const m = this.groups.get(g.id); return !m || g.lt > m.lt || (g.lt !== m.lt && !this.unsent.groups.has(g.id)); });
     for (const g of gs) this.groups.set(g.id, g);
     for (const d of ds) this.docs.set(d.id, d);
@@ -205,11 +229,15 @@ export class WebStore implements Store {
   private pull(first = false): Promise<void> {
     return (this.pulling ??= (async () => {
       try {
-        const c = (await (await this.call("GET", `/changes?since=${this.cursor}`)).json()) as Changes;
-        for (const d of c.docs) d.stamp = d.hash;
-        this.name = c.name;
-        this.take(c.docs, c.groups);
-        this.cursor = Math.max(this.cursor, c.seq);
+        for (let more = true; more;) {
+          if (this.lost) { await this.anew(); break; }
+          const c = await this.news(this.cursor, this.epoch);
+          if (c.seq < this.cursor || (this.epoch && c.epoch && c.epoch !== this.epoch)) { this.lost = true; continue; }
+          this.epoch = c.epoch || this.epoch;
+          this.name = c.name;
+          this.take(c.docs, c.groups);
+          this.cursor = c.seq; more = !!c.more;
+        }
         if (!this.saves && !this.unsent.docs.size) this.set({ state: "ok", pending: 0, at: Date.now() });
       } catch (e) {
         if (first || e instanceof SignInNeeded) throw e;
@@ -218,18 +246,38 @@ export class WebStore implements Store {
     })().finally(() => { this.pulling = null; }));
   }
 
+  private async news(since: number, epoch: string): Promise<Changes> { const c = (await (await this.call("GET", `/changes?since=${since}&most=5000&epoch=${epoch}`)).json()) as Changes; for (const d of c.docs) d.stamp = d.hash; return c; }
+  /** Loads everything again. Only when all of it is here does it take the place of what was shown, so that nothing being saved meanwhile finds an empty wall. */
+  private async anew(): Promise<void> {
+    const docs = new Map<string, Doc>(), groups = new Map<string, Group>();
+    let cursor = 0, epoch = "", name = "";
+    for (let more = true; more;) {
+      const c = await this.news(cursor, epoch);
+      if (c.seq < cursor || (epoch && c.epoch !== epoch)) throw new HttpError(503, "It changed in the middle."); // the next pull starts over
+      for (const d of c.docs) docs.set(d.id, d);
+      for (const g of c.groups) groups.set(g.id, g);
+      cursor = c.seq; epoch = c.epoch ?? ""; name = c.name; more = !!c.more;
+    }
+    for (const d of this.docs.values()) if (!docs.has(d.id)) docs.set(d.id, { ...d, gone: true });
+    for (const g of this.groups.values()) if (!groups.has(g.id)) groups.set(g.id, { ...g, gone: true });
+    this.docs = docs; this.groups = groups; this.cursor = cursor; this.epoch = epoch; this.name = name; this.lost = false;
+    this.unsent.docs.clear(); this.unsent.groups.clear();
+    this.emit({ type: "rows", docs: [...docs.values()], groups: [...groups.values()] });
+    this.emit({ type: "notice", tone: "warn", text: "The cloud was emptied or put back from a backup, so this is what it has now. Your computers bring back what they have the next time they sync." });
+  }
+
   private listen(): void {
     const ws = new WebSocket(`${location.origin.replace(/^http/, "ws")}/api/w/${this.wall}/ws`);
-    let heard = Date.now();
+    let heard = Date.now(), first = true;
     // A phone that slept can hold on to a line that has long been dead.
     const beat = setInterval(() => { if (ws.readyState !== 1) return; if (Date.now() - heard > 100_000) ws.close(); else ws.send("ping"); }, 40_000);
-    ws.onmessage = (e) => { heard = Date.now(); if (e.data !== "pong" && (JSON.parse(String(e.data)) as { seq: number }).seq > this.cursor) void this.pull(); };
+    ws.onmessage = (e) => { heard = Date.now(); if (e.data === "pong") return; const { seq } = JSON.parse(String(e.data)) as { seq: number }; if (first ? seq !== this.cursor : seq > this.cursor) void this.pull(); first = false; };
     ws.onclose = () => { clearInterval(beat); setTimeout(() => { this.listen(); void this.pull(); }, 4000); };
   }
 
-  private async call(method: string, at: string, o: { json?: unknown; body?: Uint8Array; headers?: Record<string, string>; ok?: number[]; /** Someone is waiting for exactly this. */ first?: boolean } = {}): Promise<Response> {
+  private async call(method: string, at: string, o: { json?: unknown; body?: Uint8Array; headers?: Record<string, string>; ok?: number[]; /** Someone is waiting for exactly this. */ first?: boolean; stop?: AbortSignal | undefined } = {}): Promise<Response> {
     const r = await fetch(`/api/w/${this.wall}${at}`, {
-      method, ...(o.first ? { priority: "high" as const } : {}),
+      method, ...(o.stop ? { signal: o.stop } : {}), ...(o.first ? { priority: "high" as const } : {}),
       headers: { "x-wall-by": encodeURIComponent(device()), ...(o.json ? { "content-type": "application/json" } : {}), ...o.headers },
       body: o.json ? JSON.stringify(o.json) : (o.body as BodyInit | undefined),
     });

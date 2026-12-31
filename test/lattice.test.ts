@@ -157,3 +157,17 @@ test("paths from elsewhere can't leave the folder", () => {
   assert.equal(freePath("a/B.docx", new Set(["a/b.docx", "a/b 2.docx"])), "a/B 3.docx");
   assert.match(copyPath("a/Ch 1.docx", "Studio Mac", new Date(2026, 11, 28, 21, 59)), /^a\/Ch 1 \(Studio Mac, Dec 28 9\.59 PM\)\.docx$/);
 });
+
+test("a document that turns out to be as long as it was thought to be moves nothing, and one that isn't moves what it has to", () => {
+  const sizes = new Map<string, number>(), w = wall(drive(3000), (i) => sizes.get(i) ?? 1), ids = [...w.docs.keys()], slots = () => JSON.stringify([w.rects(), w.l.bounds]), was = slots(), at = [w.l.rev, w.l.frames];
+  for (const i of ids.slice(0, 200)) w.l.recount(i); w.l.update(); assert.deepEqual([w.l.rev, w.l.frames, slots()], [...at, was]);
+  // Whatever is changed, it ends up like a wall that was made from the same rows at once.
+  const again = () => { const l = new Lattice((i) => sizes.get(i) ?? 1); for (const g of w.groups.values()) l.setGroup(g); for (const d of w.docs.values()) l.setDoc(d); l.update(); return JSON.stringify([ids.map((id) => [id, l.rect(id)]), l.bounds, l.inOrder(ids)]); };
+  let quiet = 0;
+  for (let i = 0; i < 60; i++) {
+    const k = ids[Math.floor(rnd() * ids.length)]!, d = w.docs.get(k)!, mate = [...w.docs.values()].find((q) => q.grp === d.grp && q.id !== k), before = w.l.frames;
+    if (i % 3 === 0 && mate) { w.doc({ ...d, col: mate.col, ord: mate.ord }); w.doc({ ...mate, col: d.col, ord: d.ord }); } else if (i % 3 === 1) { sizes.set(k, 1 + Math.floor(rnd() * 5)); w.doc({ ...d, fit: true }); w.l.recount(k); } else w.doc({ ...d, rows: 1 + Math.floor(rnd() * 6) });
+    w.l.update(); if (w.l.frames === before) quiet++; assert.equal(JSON.stringify([ids.map((id) => [id, w.l.rect(id)]), w.l.bounds, w.l.inOrder(ids)]), again());
+  }
+  assert.ok(quiet > 5, `only ${quiet} changes stayed inside their group`);
+});

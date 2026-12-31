@@ -58,7 +58,7 @@ async function settled(editor: DocxEditorInstance): Promise<void> {
 export interface Drawn { pages: Page[]; looks: [string, string][]; faces: KeptFace[] }
 /**
  * Draws every page. A long document takes a while, so `early` gets the page someone is waiting for as soon
- * as it is there, with the others still empty.
+ * as it is there, with the others still empty, and then again whenever there are more.
  */
 export async function docxPages(bytes: Uint8Array, first: number, early: (d: Drawn) => void): Promise<Drawn> {
   const place = freePlace();
@@ -97,6 +97,7 @@ async function draw(bytes: Uint8Array, place: Place, first: number, early: (d: D
       if (made?.src && img) img.src = made.src; else if (card && (made?.html || made?.src)) card.outerHTML = `<div style="position:absolute;left:0px;top:0px;width:100%;height:100%">${made.html ?? `<img src="${made.src}" alt="" style="width:100%;height:100%">`}</div>`;
     }
   };
+  let told = 0;
   for (const i of order) {
     const find = () => host.querySelector<HTMLElement>(`.docx-page[data-page-index="${i}"]`)!;
     let page = find();
@@ -113,7 +114,8 @@ async function draw(bytes: Uint8Array, place: Place, first: number, early: (d: D
       if (kept) faces.set(kept.name, kept.faces);
     }
     pages[i] = await flatten(page, i === 0, (f) => names.get(f) ?? f, looks, mend);
-    if (i === start && count > 4) early(all());
+    // The longer it takes, the less often: whoever listens looks at every page each time.
+    if (count > 4 && (i === start || performance.now() - told > Math.max(700, count * 4))) { early(i === start ? all() : { pages: [...pages], looks: [...looks], faces: [...faces.values()].flat() }); told = performance.now(); }
   }
   return all();
 }

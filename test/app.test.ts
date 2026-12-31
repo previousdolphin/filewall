@@ -2,7 +2,7 @@
 // Run "npm run build:desktop" first.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,6 +88,10 @@ test("a document that is only shown is read like anywhere else: the wheel scroll
   for (let i = 0; i < 30 && !/2 of 2/.test(await bar()); i++) { await p.mouse.wheel(0, 120); await wait(60); }
   const there = await at(); assert.match(await bar(), /2 of 2/); assert.equal(there.width, near.width, "it didn't zoom"); assert.ok(there.y > 0, "at the top of the next page");
   await p.keyboard.press("Escape"); await wait(1200); const back = await at(); assert.ok(Math.abs(back.x - home.x) < 1 && Math.abs(back.width - home.width) < 1); assert.match(await bar(), /By folder/);
+  // A click beside it lets go of it as well, and the wall stays where it is.
+  await win(p, "How a harbour").click(); await wait(1300); assert.match(await bar(), /of 2/); const read = await at();
+  const beside = await p.evaluate(() => { for (let x = 8; x < innerWidth; x += 12) for (let y = 70; y < innerHeight - 70; y += 12) { const e = document.elementFromPoint(x, y); if (e?.closest(".board") && !e.closest(".win, .grp, [data-win], [data-region], button")) return [x, y]; } return null; });
+  assert.ok(beside, "there is wall beside it"); await p.mouse.click(beside[0]!, beside[1]!); await until("the page to be let go", async () => /By folder/.test(await bar())); assert.ok(Math.abs((await at()).x - read.x) < 1); await whole(p); await wait(1200);
 });
 
 test("what is typed over an open page never makes, moves or removes a file", async () => {
@@ -254,6 +258,70 @@ test("what is only shown keeps its shapes, tables and charts, from whatever prog
     assert.equal(seen.length, 10); assert.deepEqual(seen.filter((w) => w.sorry).map((w) => w.name), ["Half"]);
     for (const w of seen.filter((w) => w.name.startsWith("Harbour") && !w.sorry)) { assert.match(w.text, /The north quay/); assert.match(w.text, /Scale/); assert.match(w.text, /Tolliver/); assert.ok(w.shapes >= 5, `${w.shapes} shapes`); assert.equal(w.cells, 9); }
     for (const w of seen.filter((w) => w.name.startsWith("Barrels"))) assert.ok(w.bars >= 6, `${w.name}: ${w.bars} bars`);
+  } finally { await other.close(); }
+});
+
+test("two people with one folder: each has a wall of their own, and a view shows one of them how the other laid things out", { skip: (process.getuid?.() === 0 || process.platform === "win32") && "this account can open everything" }, async () => {
+  const dir = join(box, "Company"), put = (f: string, t: string) => { mkdirSync(join(dir, f, ".."), { recursive: true }); writeFileSync(join(dir, f), t); }, view = join(dir, "Board pack.wall");
+  put("Plan.md", "# Plan"); put("Legal/Offer.md", "# Offer"); put("Payroll/Salaries.md", "# Salaries");
+  const come = async (who: string) => { const a = await _electron.launch({ executablePath: exe, args: [...(process.platform === "linux" ? ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"] : []), HOME, dir], env: { ...process.env, WALL_DATA: join(box, `data ${who}`) } as Record<string, string> }), g = await a.firstWindow(); listen(g, who); await g.waitForSelector(".win"); await drawn(g); return { a, g, menu: async (t: string) => { await g.locator(".bar .view").click(); await g.locator(".menu button", { hasText: t }).first().click(); await wait(300); } }; };
+  const ann = await come("ann");
+  try {
+    assert.equal(await ann.g.locator(".panel").count(), 0, "the first one here isn't asked anything");
+    await ann.menu("Share a view"); const f = ann.g.locator(".share"); await f.locator("input").first().fill("Board pack"); await f.getByLabel("Your name, for the others").fill("Ann"); await f.locator("button.main").click(); await ann.g.waitForSelector(".bar .name.shared"); assert.ok(existsSync(view)); assert.doesNotMatch(readFileSync(view, "utf8"), /Salaries|Offer/);
+    // In a view, Delete takes a document out. The file stays.
+    await title(ann.g, "Offer"); await ann.g.keyboard.press("Delete"); await until("it to be out of the view", async () => !(await names(ann.g)).includes("Offer")); assert.ok(existsSync(join(dir, "Legal/Offer.md"))); await until("the view to be saved", () => /,1\][,\n]/.test(readFileSync(view, "utf8")));
+    await ann.g.locator(".bar .back").click(); await until("the own wall again", async () => (await names(ann.g)).includes("Offer")); await wait(2500);
+  } finally { await ann.a.close(); }
+  chmodSync(join(dir, "Payroll"), 0o000);
+  const ben = await come("ben");
+  try {
+    await ben.g.waitForSelector(".people button"); assert.match((await ben.g.locator(".people").textContent())!, /Ann/); await ben.g.getByRole("button", { name: "Start my own wall" }).click(); await until("the question to be gone", async () => !(await ben.g.locator(".people").count()));
+    await ben.menu("Board pack"); await ben.g.waitForSelector(".win.shut"); assert.deepEqual(await names(ben.g), ["", "Plan"].sort()); assert.doesNotMatch((await ben.g.locator("body").textContent())!, /Salaries/);
+    const was = readFileSync(view, "utf8"); await title(ben.g, "Plan"); await ben.g.keyboard.press("m"); await ben.g.waitForSelector(".bar .tell"); await wait(1200); assert.equal(readFileSync(view, "utf8"), was, "nobody else sees it so far");
+    await ben.g.locator(".bar .tell").click(); await until("everybody to have it", () => readFileSync(view, "utf8") !== was); assert.equal(await ben.g.locator(".bar .tell").count(), 0);
+    await ben.g.locator(".bar .back").click(); await until("the own wall", async () => (await names(ben.g)).includes("Offer"));
+  } finally { chmodSync(join(dir, "Payroll"), 0o755); await ben.a.close(); }
+});
+
+test("what cannot be changed says so once, and the words go into a file of their own", { skip: (process.getuid?.() === 0 || process.platform === "win32") && "this account can change everything" }, async () => {
+  const dir = join(box, "To read"); mkdirSync(dir); writeFileSync(join(dir, "Rules.md"), "Wash your hands.\n"); chmodSync(join(dir, "Rules.md"), 0o444);
+  const other = await _electron.launch({ executablePath: exe, args: [...(process.platform === "linux" ? ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"] : []), HOME, dir], env: { ...process.env, WALL_DATA: join(box, "data read") } as Record<string, string> });
+  try {
+    const r = await other.firstWindow(); listen(r, "read only"); await r.waitForSelector(".win"); await drawn(r); await enter(r, "Rules", 0.5, 0.1); await until("the bar to say so", async () => (await r.locator(".bar .saved").textContent()) === "Only reading");
+    await r.keyboard.type("Twice. "); const say = r.locator(".notices button", { hasText: "Save as a new file" }); await say.waitFor(); assert.equal(readFileSync(join(dir, "Rules.md"), "utf8"), "Wash your hands.\n");
+    await say.click(); await until("the new file", () => existsSync(join(dir, "Rules, my version.md"))); assert.match(readFileSync(join(dir, "Rules, my version.md"), "utf8"), /Twice\. /); assert.equal(readFileSync(join(dir, "Rules.md"), "utf8"), "Wash your hands.\n");
+    await r.keyboard.type("Dry them. "); await until("the writing to go on in it", () => /Dry them\. /.test(readFileSync(join(dir, "Rules, my version.md"), "utf8")));
+  } finally { await other.close(); }
+});
+
+/** The smallest PDF there is, with one line on it. */
+function onePage(line: string): string {
+  const draw = `BT /F 24 Tf 72 700 Td (${line}) Tj ET`, parts = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>", `<< /Length ${draw.length} >>\nstream\n${draw}\nendstream`, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  let out = "%PDF-1.4\n"; const at = parts.map((x, i) => { const from = out.length; out += `${i + 1} 0 obj\n${x}\nendobj\n`; return from; }), table = out.length;
+  return `${out}xref\n0 6\n0000000000 65535 f \n${at.map((n) => `${String(n).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${table}\n%%EOF\n`;
+}
+
+test("find can be narrowed, read a pattern and be shown as a list, and several documents are handled at once", async () => {
+  const dir = join(box, "Office"); mkdirSync(join(dir, "Bills/2025"), { recursive: true }); mkdirSync(join(dir, "Letters")); mkdirSync(join(dir, "Old"));
+  const put = (p: string, text: string, day: number) => { writeFileSync(join(dir, p), text); utimesSync(join(dir, p), day, day); }, now = Date.now() / 1000;
+  put("Bills/2025/Rope.md", "Order PO-88213, rope and tar.\n", now - 86400); put("Bills/2025/Sail.txt", "Order PO-90417, canvas.\n", now - 90 * 86400); put("Letters/Ann.md", "Ann asks about rope, and about po-7.\n", now - 86400); put("Old/Tar.md", "Tar, in barrels.\n", now - 900 * 86400); writeFileSync(join(dir, "Letters/Report.pdf"), onePage("Twelve barrels came in"));
+  const other = await _electron.launch({ executablePath: exe, args: [...(process.platform === "linux" ? ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"] : []), HOME, dir], env: { ...process.env, WALL_DATA: join(box, "data office") } as Record<string, string> });
+  try {
+    const g = await other.firstWindow(); listen(g, "office"); await g.waitForSelector(".win"); await drawn(g);
+    const find = g.locator(".find input"), said = (re: RegExp) => until(`Find to say ${re}`, async () => re.test((await g.locator(".find output").textContent().catch(() => "")) ?? "")), rows = () => g.locator(".list .line b").allTextContents(), pressed = (n: string) => g.getByRole("button", { name: n, exact: true });
+    await find.fill("rope order"); await said(/in 1 document/); await find.fill("rope OR canvas"); await said(/in 3 documents/); await find.fill("rope -order"); await said(/in 1 document/);
+    await g.getByRole("button", { name: "Narrow it down" }).click(); await find.fill("rope"); await said(/in 2 documents/); await g.getByLabel("Folder", { exact: true }).selectOption("Letters"); await said(/in 1 document/); await g.getByLabel("Folder", { exact: true }).selectOption("");
+    await pressed("Regular expression").click(); await find.fill("PO-\\d{5}"); await said(/in 2 documents/); await find.fill("(PO"); await said(/Not a pattern yet/); assert.match((await g.locator(".results [role=alert]").textContent())!, /without its \)/); await pressed("Regular expression").click();
+    // Without any words, only what it narrows down to. Then the same as a list.
+    await find.fill(""); await g.getByLabel("When it was changed").selectOption("before:1y"); await said(/^1 document$/); await g.getByLabel("When it was changed").selectOption(""); await find.fill("rope"); await said(/in 2 documents/); await g.locator(".with button", { hasText: "As a list" }).click(); await until("the list", async () => (await rows()).length === 2); assert.ok(await g.locator(".list mark").count());
+    await g.keyboard.press("Escape"); await until("all of them", async () => (await rows()).length === 5); await g.locator(".list .heads button", { hasText: "Name" }).click(); await until("them by name", async () => (await rows())[0]!.startsWith("Tar") || (await rows())[0]!.startsWith("Ann"));
+    if (!(await rows())[0]!.startsWith("Ann")) await g.locator(".list .heads button", { hasText: "Name" }).click(); await until("from A to Z", async () => /^Ann.*Report.*Rope.*Sail.*Tar/.test((await rows()).join(" "))); await g.locator(".list .rows").focus(); await g.keyboard.press("Home"); await g.keyboard.press("ArrowDown"); await g.keyboard.press("Enter");
+    // Opened from the list, back to the list. In between, the text of a PDF can be selected and copied.
+    const line = g.locator(".win.read .words span").first(); await line.waitFor(); await wait(900); const b = (await line.boundingBox())!, text = (await line.textContent())!.trim(); await g.mouse.move(b.x + 1, b.y + b.height / 2); await g.mouse.down(); await g.mouse.move(b.x + b.width + 6, b.y + b.height / 2, { steps: 5 }); await g.mouse.up();
+    await g.keyboard.press(KEYS("c")); await until("the words to be on the clipboard", async () => (await other.evaluate(({ clipboard }) => clipboard.readText())) === text); await g.locator(".bar .back").click(); await g.waitForSelector(".list");
+    // Two at once, into a group. The files stay where they are.
+    await g.locator(".list .line", { hasText: "Rope" }).click(); await g.locator(".list .line", { hasText: "Sail" }).click({ modifiers: [mac ? "Meta" : "Control"] }); assert.match((await g.locator(".chosen b").textContent())!, /^2/); await g.locator(".chosen button", { hasText: "Group" }).click(); await until("them to be on the wall, grouped", async () => !(await g.locator(".list").count()) && (await g.locator("[data-group]").count()) > 0); assert.ok(existsSync(join(dir, "Bills/2025/Rope.md")) && existsSync(join(dir, "Bills/2025/Sail.txt")));
   } finally { await other.close(); }
 });
 

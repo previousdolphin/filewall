@@ -1,9 +1,9 @@
-import type { Found } from "../../shared/find.ts";
+import type { Answer, Left } from "../../shared/find.ts";
 import type { Part } from "../../shared/hub.ts";
 import type { Written } from "../../shared/place.ts";
 import type { Doc, Group, GroupPatch, MetaPatch, Place, Version } from "../../shared/types.ts";
 
-export type { Found, Part, Written };
+export type { Answer, Left, Part, Written };
 export interface SyncState { state: "off" | "ok" | "busy" | "offline" | "refused"; pending: number; at: number; error?: string; url?: string }
 export interface WallInfo { id: string; name: string; parts: Part[]; docs: Doc[]; groups: Group[] }
 /** What is known about a document without drawing it: how long it is, and roughly what its first page looks like. */
@@ -50,13 +50,15 @@ export interface Store {
   read(id: string): Promise<{ bytes: Uint8Array; stamp: string }>;
   /** `base` is the stamp of the contents the edit started from. */
   write(id: string, bytes: Uint8Array, base: string): Promise<Written>;
-  create(path: string, bytes: Uint8Array, place: Place | null, part?: string): Promise<Doc>;
+  /** `at` is the date the file has where it comes from. */
+  create(path: string, bytes: Uint8Array, place: Place | null, part?: string, at?: number): Promise<Doc>;
   patch(docs: MetaPatch[], groups: GroupPatch[]): Promise<void>;
   remove(ids: string[]): Promise<void>;
   versions(id: string): Promise<Version[]>;
   readVersion(id: string, hash: string): Promise<Uint8Array>;
   /** Searches the documents that have been read, drawn or not. */
-  find(q: string): Promise<Found[]>;
+  /** What each storage has to say about it. `parts` are the words that are left to look for where a name has the others. */
+  find(q: string, parts: Left[], stop?: AbortSignal): Promise<Answer[]>;
   /** Documents that are equal, byte for byte, where that takes more than comparing what is known. */
   same?(): Promise<string[][]>;
   /** Words that run through some of the documents. */
@@ -67,6 +69,10 @@ export interface Store {
   picture(id: string, large?: boolean): Promise<string>;
   syncNow(): void;
   confirmVanished?(part: string): void;
+  /** Says which of the people who arranged a storage is the one here, or null for none of them. */
+  settle?(part: string, who: string | null): Promise<void>;
+  /** Whether this person may change a document, as far as that can be known before trying. */
+  mayChange?(id: string): Promise<boolean>;
   /** Brings back documents that have just been deleted, for storages without a trash that people can open. */
   putBack?(docs: Doc[]): Promise<void>;
   /** Set by the wall: saves what is being written, before a storage is taken away. False if that didn't work. */

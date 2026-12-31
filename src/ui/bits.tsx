@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { PAGE_W, ROW, UNIT } from "../../shared/lattice.ts";
-import { canEdit, onlineOf } from "../../shared/paths.ts";
+import { canEdit, kindOf, onlineOf } from "../../shared/paths.ts";
 import type { DesktopStore } from "../stores/desktop.ts";
 import { calm } from "../camera.ts";
 import type { Wall } from "../wall.ts";
@@ -56,18 +56,20 @@ export function WallMenu({ wall, add }: { wall: Wall; add: () => void }) {
     grouped.some((id) => wall.pagesOf(id) > 1) && { label: out ? "Fold them all to one page" : "Unfold every page in it", run: () => wall.unfold(grouped, !out) },
     { label: "Select its documents", run: () => { wall.sel = new Set(group.cols.flatMap((c) => c.ids)); wall.bump(); } },
   ] : ids.length ? [
-    one && { label: canEdit(one.path) ? "Write in it" : "Look at it", keys: "Enter", run: () => wall.openDoc(one.id, wall.firstOf(one.id), null) },
-    one && { label: opens(wall, one), run: () => void wall.outside(one.id) },
-    one && desk && (wall.parts.get(one.part ?? "")?.kind ?? "folder") === "folder" && { label: mac ? "Show in Finder" : "Show in its folder", run: () => void desk.call("showInFolder", one.id) },
+    one && !one.shut && { label: kindOf(one.path) === "view" ? "Open this view" : canEdit(one.path) ? "Write in it" : "Look at it", keys: "Enter", run: () => wall.openDoc(one.id, wall.firstOf(one.id), null) },
+    one && !one.shut && { label: opens(wall, one), run: () => void wall.outside(one.id) },
+    one && !one.shut && desk && (wall.parts.get(one.part ?? "")?.kind ?? "folder") === "folder" && { label: mac ? "Show in Finder" : "Show in its folder", run: () => void desk.call("showInFolder", one.id) },
     "line",
     !min && many && { label: folded ? "Unfold every page" : "Fold to one page", keys: "U", run: () => wall.unfold(ids, folded) },
     { label: min ? "Bring back" : "Minimize", keys: "M", run: () => wall.minimize(ids, !min) },
     !wall.viewed && { label: ids.length > 1 ? "Group these" : "Start a group", keys: `${cmd}G`, run: () => wall.group(ids) },
+    wall.listing && one && { label: "Show it on the wall", run: () => wall.goTo(one.id) },
     { label: "Shape", run: () => { wall.sel = new Set(ids); wall.panel = { kind: "shape" }; wall.bump(); } },
-    one && { label: "Rename", keys: "F2", run: () => { wall.renaming = one.id; wall.bump(); } },
-    one && { label: "Earlier versions", run: () => { wall.panel = { kind: "versions", id: one.id }; wall.bump(); } },
+    one && !one.shut && { label: "Rename", keys: "F2", run: () => { wall.renaming = one.id; wall.bump(); } },
+    one && !one.shut && { label: "Earlier versions", run: () => { wall.panel = { kind: "versions", id: one.id }; wall.bump(); } },
+    { label: wall.shared ? "Put in another view" : "Share as a view", run: () => { wall.sel = new Set(ids); wall.panel = { kind: "share" }; wall.bump(); } },
     "line",
-    { label: ids.length > 1 ? `Move ${ids.length} to the trash` : "Move to the trash", keys: mac ? "⌫" : "Del", danger: true, run: () => void wall.remove(ids) },
+    wall.shared ? { label: ids.length > 1 ? `Take ${ids.length} out of this view` : "Take out of this view", keys: mac ? "⌫" : "Del", run: () => void wall.remove(ids) } : { label: ids.length > 1 ? `Move ${ids.length} to the trash` : "Move to the trash", keys: mac ? "⌫" : "Del", danger: true, run: () => void wall.remove(ids) },
   ] : [
     { label: "New document", keys: "N", run: () => void wall.newDocument() },
     { label: "Add files", run: add },
@@ -75,6 +77,7 @@ export function WallMenu({ wall, add }: { wall: Wall; add: () => void }) {
     { label: "What’s here", run: () => { wall.panel = { kind: "insights" }; wall.bump(); } },
     { label: "See the whole wall", keys: "0", run: () => wall.whole() },
     { label: "Zoom to an area", keys: "Z, then drag", run: () => { wall.areaMode = true; wall.bump(); } },
+    { label: "Share a view", run: () => { wall.panel = { kind: "share" }; wall.bump(); } },
     { label: "Look", run: () => { wall.panel = { kind: "look" }; wall.bump(); } },
     { label: "Shape", run: () => { wall.panel = { kind: "shape" }; wall.bump(); } },
     !!desk && { label: "Agents", run: () => { wall.panel = { kind: "agents" }; wall.bump(); } },

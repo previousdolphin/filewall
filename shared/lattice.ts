@@ -51,6 +51,15 @@ export const shaped = (d: { shape?: unknown }): { shape?: string } => (d.shape =
 /** A key that says where in a row of things something stands. */
 export const isKey = (k: unknown): k is string => typeof k === "string" && /^[0-9A-Za-z]{1,500}$/.test(k);
 
+const firstOf = (b: Body): string | undefined => b.box ?? b.cols[0]?.ids[0];
+const sameFrame = (a: Body, b: Body): boolean => a.w === b.w && a.h === b.h && !!a.box === !!b.box;
+const sameInside = (a: Body, b: Body): boolean => {
+  if (a.box || b.box || a.cols.length !== b.cols.length || a.slots.size !== b.slots.size) return false;
+  for (const [i, c] of a.cols.entries()) { const d = b.cols[i]!; if (c.key !== d.key || c.x !== d.x || c.wide !== d.wide || c.rows !== d.rows) return false; }
+  for (const [id, s] of a.slots) { const t = b.slots.get(id); if (!t || s.col !== t.col || s.index !== t.index || s.y !== t.y || s.rows !== t.rows || s.wide !== t.wide) return false; }
+  return true;
+};
+
 /** Finds what a block would touch without asking every other block. */
 class Neighbours {
   private cells = new Map<number, Block[]>();
@@ -95,6 +104,8 @@ export class Lattice {
   bounds: Rect = { x: 0, y: 0, w: PAGE_W, h: CELL_H };
   /** Goes up whenever something has moved. */
   rev = 0;
+  /** Goes up when a group has moved, or has another size or another first document. Most changes stay inside one group. */
+  frames = 0;
   private docs = new Map<string, Placed>();
   private groups = new Map<string, Group>();
   private members = new Map<string, Set<string>>();
@@ -142,9 +153,11 @@ export class Lattice {
   /** Brings the wall up to date. Cheap when nothing changed. */
   update(): this {
     if (!this.stale.size && !this.moved) return this;
+    const was: [Body | undefined, string][] = [];
     for (const id of this.stale) {
       const m = this.members.get(id);
       if (!m) continue;
+      was.push([this.body.get(id), id]);
       const shut = this.groups.get(id);
       if (shut && boxOf(shut.box) === "spines" && isShut(shut.box)) {
         // Up to four pages wide, and then one shelf under the other.
@@ -171,7 +184,8 @@ export class Lattice {
       this.body.set(id, { id, name: g?.name ?? "", x: toSpot(g?.x ?? 0), y: toSpot(g?.y ?? 0), w: across * 4, h, cols, slots });
     }
     this.stale.clear();
-    this.moved = false;
+    if (!this.moved && was.every(([old, id]) => old && sameFrame(old, this.body.get(id)!))) return this.inPlace(was as [Body, string][]);
+    this.moved = false; this.frames++;
     const spots = settle([...this.body.values()].map((b) => this.block(b)));
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const b of this.body.values()) {
@@ -182,6 +196,18 @@ export class Lattice {
     this.bodies = [...this.body.values()].sort((a, b) => a.y - b.y || a.x - b.x);
     this.bounds = this.bodies.length ? { x: x0 * UNIT, y: y0 * ROW, w: (x1 - x0) * UNIT, h: (y1 - y0) * ROW } : { x: 0, y: 0, w: PAGE_W, h: CELL_H };
     this.rev++;
+    return this;
+  }
+  /** No group is larger or smaller than before, so none of them moves, and nobody has to look at the others. */
+  private inPlace(was: [Body, string][]): this {
+    let changed = false;
+    for (const [old, id] of was) {
+      const b = this.body.get(id)!;
+      if (sameInside(old, b)) { this.body.set(id, old); continue; }
+      b.x = old.x; b.y = old.y; changed = true;
+      if (firstOf(old) !== firstOf(b)) this.frames++;
+    }
+    if (changed) { this.bodies = this.bodies.map((b) => this.body.get(b.id)!); this.rev++; }
     return this;
   }
   private block(b: Body): Block { const g = this.groups.get(b.id); return { id: b.id, x: toSpot(g?.x ?? 0), y: toSpot(g?.y ?? 0), w: b.w, h: b.h, lt: Math.max(g?.lt ?? 0, g?.hold ?? 0) }; }
@@ -219,9 +245,10 @@ export class Lattice {
   }
   /** Reading order: group by group, left to right, then down. */
   inOrder(ids: Iterable<string>): string[] {
-    const rank = new Map(this.bodies.map((b, i) => [b.id, i])), at = new Map<string, [number, number, number]>();
-    for (const id of ids) { const d = this.docs.get(id), s = this.slot(id); if (d && s) at.set(id, [rank.get(d.grp) ?? 0, s.y, s.col]); }
-    return [...at.keys()].sort((a, b) => { const p = at.get(a)!, q = at.get(b)!; return p[0] - q[0] || p[1] - q[1] || p[2] - q[2]; });
+    const inside = new Map<string, [id: string, y: number, col: number][]>(), out: string[] = [];
+    for (const id of new Set(ids)) { const d = this.docs.get(id), s = this.slot(id); if (!d || !s) continue; const g = inside.get(d.grp); if (g) g.push([id, s.y, s.col]); else inside.set(d.grp, [[id, s.y, s.col]]); }
+    for (const b of this.bodies) for (const [id] of inside.get(b.id)?.sort((p, q) => p[1] - q[1] || p[2] - q[2]) ?? []) out.push(id);
+    return out;
   }
 
   /**

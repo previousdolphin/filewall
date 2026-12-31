@@ -1,33 +1,44 @@
-// Two computers, one wall, and Cloudflare's own runtime in between. Needs `npm run web` running.
-import test, { after, before } from "node:test";
+// Two computers, one wall, and the cloud half in between. It runs in here, unless WALL_URL says where another one is,
+// for example Cloudflare's own runtime:
+//   npm run web, and then WALL_URL=http://127.0.0.1:5178 WALL_KEY=… node --test test/sync.test.ts
+import test, { after, afterEach, before } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import type { AddressInfo } from "node:net";
 import * as path from "node:path";
+import { start } from "../cloud/server.ts";
 import { LocalDisk } from "../desktop/disk.ts";
 import { SqliteKeeper } from "../desktop/keep.ts";
 import { Sync } from "../desktop/sync.ts";
 import { sha256 } from "../shared/disk.ts";
+import type { Answer } from "../shared/find.ts";
 import { Place, type PlaceOptions } from "../shared/place.ts";
 import { HOW, skim } from "../shared/skim.ts";
 
-const URL_ = process.env.WALL_URL ?? "http://127.0.0.1:5178", KEY = process.env.WALL_KEY ?? "local-test-key-000000000000";
+const KEY = process.env.WALL_KEY ?? "local-test-key-000000000000"; let URL_ = process.env.WALL_URL ?? "", server: ReturnType<typeof start> | null = null;
 const text = (s: string) => new TextEncoder().encode(s), str = (b: Uint8Array) => new TextDecoder().decode(b);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let tmp = "";
-before(async () => { tmp = await fs.mkdtemp(path.join(os.tmpdir(), "wall-")); });
-after(async () => { await fs.rm(tmp, { recursive: true, force: true }); });
+before(async () => {
+  tmp = await fs.mkdtemp(path.join(os.tmpdir(), "wall-")); if (URL_) return;
+  const here = (server = start({ data: path.join(tmp, "cloud"), app: path.join(tmp, "nothing"), key: KEY })); await new Promise<void>((ok) => here.listen(0, "127.0.0.1", ok)); URL_ = `http://127.0.0.1:${(here.address() as AddressInfo).port}`;
+});
+after(async () => { if (server) { (server as typeof server & { hangUp(): void }).hangUp(); server.close(); server.closeAllConnections(); } await fs.rm(tmp, { recursive: true, force: true }); });
+/** What still runs when a test is over is stopped, also if the test failed. Otherwise nobody would ever hear about it, because the syncs go on. */
+const running = new Set<{ stop?(): void; close?(): Promise<void> }>(), lately = <T extends { stop?(): void; close?(): Promise<void> }>(what: T): T => { running.add(what); return what; };
+afterEach(async () => { const all = [...running]; running.clear(); for (const r of all) r.stop?.(); for (const r of all) await r.close?.().catch(() => {}); });
 
 /** Opens a folder the way the app does, on a computer with this name. */
-async function open(dir: string, device: string, wall?: PlaceOptions["wall"]) { const p = await Place.open(new LocalDisk(dir), { device, name: path.basename(dir), keeper: new SqliteKeeper(path.join(tmp, "app", `${path.basename(dir)}.db`)), watch: false, wall }); await p.scan(); return p; }
+async function open(dir: string, device: string, wall?: PlaceOptions["wall"]) { const p = await Place.open(new LocalDisk(dir), { device, name: path.basename(dir), keeper: new SqliteKeeper(path.join(tmp, "app", `${path.basename(dir)}.db`)), watch: false, wall }); lately(p); await p.scan(); return p; }
 
 async function pair(files: Record<string, string>) {
   const dirA = await fs.mkdtemp(path.join(tmp, "a-")), dirB = await fs.mkdtemp(path.join(tmp, "b-"));
   for (const [p, t] of Object.entries(files)) { await fs.mkdir(path.dirname(path.join(dirA, p)), { recursive: true }); await fs.writeFile(path.join(dirA, p), t); }
   const a = await open(dirA, "Studio Mac");
-  const sa = new Sync(a, URL_, KEY); await sa.start(); assert.equal(sa.status.state, "ok", sa.status.error);
+  const sa = lately(new Sync(a, URL_, KEY)); await sa.start(); assert.equal(sa.status.state, "ok", sa.status.error);
   const b = await open(dirB, "Laptop", { id: a.id, name: a.name });
-  const sb = new Sync(b, URL_, KEY); await sb.start(); assert.equal(sb.status.state, "ok", sb.status.error);
+  const sb = lately(new Sync(b, URL_, KEY)); await sb.start(); assert.equal(sb.status.state, "ok", sb.status.error);
   const settle = async () => { for (let i = 0; i < 3; i++) { await a.scan(); await sa.go(); await b.scan(); await sb.go(); } };
   const names = async (d: string) => (await fs.readdir(d, { recursive: true })).filter((n) => !n.startsWith(".wall") && n.includes(".")).sort();
   return { a, b, sa, sb, dirA, dirB, settle, names, stop: async () => { sa.stop(); sb.stop(); await a.close(); await b.close(); } };
@@ -54,6 +65,17 @@ test("an edit made in another program travels, and the doorbell brings it over b
   const v = await t.b.versions(byPath(t.b, "One.txt").id);
   assert.equal(v.length, 2); assert.equal(str(await t.b.readVersion(byPath(t.b, "One.txt").id, v[1]!.hash)), "first");
   await t.stop();
+});
+
+test("a file from 2019 is from 2019 everywhere, and an edited one from when it was edited", async () => {
+  const old = Date.UTC(2019, 4, 6), files = { "Letters/Old.txt": "2019", "New.txt": "new" }, dirs = [await fs.mkdtemp(path.join(tmp, "d-")), await fs.mkdtemp(path.join(tmp, "d-"))] as const; for (const [p, t] of Object.entries(files)) { await fs.mkdir(path.dirname(path.join(dirs[0], p)), { recursive: true }); await fs.writeFile(path.join(dirs[0], p), t); }
+  await fs.utimes(path.join(dirs[0], "Letters/Old.txt"), old / 1000, old / 1000);
+  const a = await open(dirs[0], "Studio Mac"), sa = lately(new Sync(a, URL_, KEY)); await sa.start(); assert.equal(sa.status.state, "ok", sa.status.error); const b = await open(dirs[1], "Laptop", { id: a.id, name: a.name }), sb = lately(new Sync(b, URL_, KEY)); await sb.start(); assert.equal(sb.status.state, "ok", sb.status.error);
+  const there = async () => { const r = await fetch(`${URL_}/api/w/${a.id}/changes?since=0`, { headers: { authorization: `Bearer ${KEY}` } }); return ((await r.json()) as { docs: { path: string; at: number }[] }).docs.find((d) => d.path === "Letters/Old.txt")!.at; }, dates = async () => [byPath(a, "Letters/Old.txt").at, await there(), byPath(b, "Letters/Old.txt").at];
+  assert.deepEqual(await dates(), [old, old, old]); await b.scan(); await sb.go(); await a.scan(); await sa.go(); assert.deepEqual(await dates(), [old, old, old]);
+  // Edited in another program, which gives the file a date of its own.
+  const edit = Date.UTC(2023, 7, 9); await fs.writeFile(path.join(dirs[1], "Letters/Old.txt"), "2019, looked over in 2023"); await fs.utimes(path.join(dirs[1], "Letters/Old.txt"), edit / 1000, edit / 1000);
+  await b.scan(); await sb.go(); await sa.go(); assert.deepEqual(await dates(), [edit, edit, edit]); assert.equal(await fs.readFile(path.join(dirs[0], "Letters/Old.txt"), "utf8"), "2019, looked over in 2023");
 });
 
 test("edits on both sides at once: both are kept, on both computers, with nothing lost", async () => {
@@ -129,10 +151,10 @@ test("moves made offline on both sides both land", async () => {
 
 test("offline work waits, says so, and goes up later", async () => {
   const dir = await fs.mkdtemp(path.join(tmp, "o-")); await fs.writeFile(path.join(dir, "One.txt"), "first");
-  const f = await open(dir, "Plane"), s = new Sync(f, "http://127.0.0.1:9", KEY);
+  const f = await open(dir, "Plane"), s = lately(new Sync(f, "http://127.0.0.1:9", KEY));
   await s.start(); assert.equal(s.status.state, "offline"); assert.equal(s.status.pending, 1); s.stop();
-  const s2 = new Sync(f, URL_, KEY); await s2.start(); assert.equal(s2.status.state, "ok"); assert.equal(s2.status.pending, 0); s2.stop();
-  const s3 = new Sync(f, URL_, "wrong-key-wrong-key-wrong"); await s3.start(); assert.equal(s3.status.state, "refused"); s3.stop(); await f.close();
+  const s2 = lately(new Sync(f, URL_, KEY)); await s2.start(); assert.equal(s2.status.state, "ok"); assert.equal(s2.status.pending, 0); s2.stop();
+  const s3 = lately(new Sync(f, URL_, "wrong-key-wrong-key-wrong")); await s3.start(); assert.equal(s3.status.state, "refused"); s3.stop(); await f.close();
 });
 
 test("a wall reopened later remembers its layout and what it had synced", async () => {
@@ -146,17 +168,18 @@ test("a wall reopened later remembers its layout and what it had synced", async 
 test("what has been read here can be found in the cloud by someone who has none of the files", async () => {
   const dir = await fs.mkdtemp(path.join(tmp, "w-")), keeper = new SqliteKeeper(path.join(tmp, "app", "words.db")), ask = async (method: string, at: string, body?: unknown) => { const r = await fetch(`${URL_}/api/w/${p.id}${at}`, { method, headers: { authorization: `Bearer ${KEY}` }, ...(body ? { body: JSON.stringify(body) } : {}) }); return r.status === 204 ? null : r.json(); };
   await fs.writeFile(path.join(dir, "Birds.md"), "# Birds\n\nA cormorant, then another Cormorant."); await fs.writeFile(path.join(dir, "Fish.txt"), "Herring only."); await fs.writeFile(path.join(dir, "漁.txt"), "港の古い帳簿");
-  const p = await Place.open(new LocalDisk(dir), { device: "Studio Mac", name: "Words", keeper, watch: false }); await p.scan();
+  const p = await Place.open(new LocalDisk(dir), { device: "Studio Mac", name: "Words", keeper, watch: false }); lately(p); await p.scan();
   const read = async () => { for (const d of p.live()) keeper.keepSkims([{ id: d.id, stamp: d.stamp, skim: await skim(d.path, (await p.read(d.id)).bytes) }], HOW); };
   await read();
-  const s = new Sync(p, URL_, KEY, (id) => keeper.skimOf(id)); await s.start(); assert.equal(s.status.state, "ok", s.status.error);
+  const s = lately(new Sync(p, URL_, KEY, (id) => keeper.skimOf(id))); await s.start(); assert.equal(s.status.state, "ok", s.status.error);
+  const said = async (q: string) => ((await ask("POST", "/find", { q, parts: [] })) as Answer).best.map(({ id, n }) => ({ id, n }));
   const birds = byPath(p, "Birds.md"), fish = byPath(p, "Fish.txt");
-  assert.deepEqual(await ask("GET", "/find?q=cormorant"), [{ id: birds.id, n: 2 }]); assert.deepEqual(await ask("GET", "/find?q=herr"), [{ id: fish.id, n: 1 }]); assert.deepEqual(await ask("GET", `/find?q=${encodeURIComponent("古い")}`), [{ id: byPath(p, "漁.txt").id, n: 1 }]);
+  assert.deepEqual(await said("cormorant"), [{ id: birds.id, n: 2 }]); assert.deepEqual(await said("herr"), [{ id: fish.id, n: 1 }]); assert.deepEqual(await said("/cormorants?,/i"), [{ id: birds.id, n: 1 }], "a pattern too"); assert.deepEqual(await said("古い"), [{ id: byPath(p, "漁.txt").id, n: 1 }]);
   const looks = (await ask("POST", "/looks", [birds.id, "nobody"])) as { id: string; look: string }[]; assert.equal(looks.length, 1); assert.ok(looks[0]!.look.length > 4);
   assert.deepEqual(await ask("GET", "/skims"), [], "everything has been read");
   // A change goes up first. Until someone has read it, nobody claims to know what is in it.
   await fs.writeFile(path.join(dir, "Fish.txt"), "Now with a cormorant."); await p.scan(); await s.go(); assert.deepEqual(await ask("GET", "/skims"), [fish.id]);
-  await read(); s.learned([fish.id]); await s.go(); assert.equal(((await ask("GET", "/find?q=cormorant")) as unknown[]).length, 2); assert.deepEqual(await ask("GET", "/find?q=herring"), []);
-  await fs.rm(path.join(dir, "Birds.md")); await p.scan(); for (const d of p.live()) if (d.lost) d.lost -= 10_000; await p.scan(); await s.go(); assert.deepEqual(await ask("GET", "/find?q=another"), [], "what is deleted can't be found any more");
+  await read(); s.learned([fish.id]); await s.go(); assert.equal((await said("cormorant")).length, 2); assert.deepEqual(await said("herring"), []);
+  await fs.rm(path.join(dir, "Birds.md")); await p.scan(); for (const d of p.live()) if (d.lost) d.lost -= 10_000; await p.scan(); await s.go(); assert.deepEqual(await said("another"), [], "what is deleted can't be found any more");
   s.stop(); await p.close();
 });

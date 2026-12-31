@@ -4,10 +4,11 @@ import { ask } from "../shared/net.ts";
 import { projectOf } from "../shared/bundles.ts";
 import { baseOf, cleanPath, isId, isPath } from "../shared/paths.ts";
 import { dressed } from "../shared/things.ts";
-import type { Changes, Doc, Group, Lent, Meta } from "../shared/types.ts";
+import type { Changes, Doc, Group, Lent, Meta, Version } from "../shared/types.ts";
 import { randomId, sha256 } from "../shared/disk.ts";
 import { shaped } from "../shared/lattice.ts";
-import { message, type Place, type Row, soundGroup, soundRow } from "../shared/place.ts";
+import { named } from "../shared/merge.ts";
+import { message, type Place, type Row, soundGroup, soundRow, there } from "../shared/place.ts";
 
 export interface SyncStatus { state: "off" | "ok" | "busy" | "offline" | "refused"; pending: number; at: number; error?: string }
 
@@ -15,17 +16,19 @@ class HttpError extends Error { readonly status: number; readonly body: unknown;
 
 /** Nothing came back at all. Everything else can wait for the line as well. */
 class NoLine extends Error {}
+/** The cloud doesn't remember what was agreed with it. */
+class Forgotten extends Error {}
 /** Whether it is the cloud that can't be used, and not just one document. */
-const allOver = (e: unknown) => e instanceof NoLine || (e instanceof HttpError && (e.status === 401 || e.status === 503));
+const allOver = (e: unknown) => e instanceof NoLine || e instanceof Forgotten || (e instanceof HttpError && (e.status === 401 || e.status === 503));
 
 const BAD_KEY = "That key doesn't match this cloud.";
-/** What the cloud calls it. That can be another name than here, if this computer can't have a file with that name. */
-const there = (d: Row | Doc): string => { const name = (d as Row).cloud?.name; return name?.[1] === d.path ? name[0] : d.path; };
 /** Whether a name from the cloud is the one this file has. Until version 0.2.1 the cloud changed signs in names that some computers can't take. */
 const sameName = (path: string, d: Row): boolean => path === d.path || path === there(d) || path === cleanPath(d.path);
 /** What a file from the cloud is called on this computer. */
 const nameHere = (path: string): string => (process.platform === "win32" ? cleanPath(path) : path);
-const metaOf = (d: Doc): Meta => ({ id: d.id, path: there(d), grp: d.grp, col: d.col, ord: d.ord, rows: d.rows, fit: d.fit, min: d.min, lt: d.lt, ...shaped(d) });
+const metaOf = (d: Row): Meta => ({ id: d.id, path: there(d), grp: d.grp, col: d.col, ord: d.ord, rows: d.rows, fit: d.fit, min: d.min, lt: d.lt, ...shaped(d), ...(d.cloud ? { was: d.cloud.was ?? there(d) } : {}) });
+/** How many documents' news is asked for at once, and how many moves are sent at once. */
+const PAGE = 5000, LOT = 1000;
 
 export class Sync {
   status: SyncStatus = { state: "off", pending: 0, at: 0 };
@@ -67,17 +70,24 @@ export class Sync {
   async start(): Promise<void> {
     this.stopped = false;
     const f = this.place;
-    if (f.link?.url !== this.url) {
-      // A different cloud knows nothing about what the last one had.
-      f.link = { url: this.url, cursor: 0 };
-      f.tombs = [];
-      for (const d of f.docs.values()) f.set(d, { cloud: undefined, rev: 0 });
-      for (const g of f.groups.values()) f.setGroup({ ...g, cloudLt: undefined });
-      f.factsChanged();
-    }
+    if (f.link?.url !== this.url) this.afresh();
     this.off = f.on((e) => { if (e.type === "touched") this.kick(900); });
     this.listen();
     await this.go();
+  }
+
+  /**
+   * A different cloud knows nothing about what the last one had, and neither does one that was emptied or put back from
+   * a backup. Everything is compared again then: what is the same agrees without being sent, what differs is kept twice,
+   * and what is missing there goes up.
+   */
+  private afresh(): void {
+    const f = this.place;
+    f.link = { url: this.url, cursor: 0 };
+    f.tombs = []; this.asked = false;
+    for (const d of f.docs.values()) if (d.cloud || d.rev) f.set(d, { cloud: undefined, rev: 0 });
+    for (const g of f.groups.values()) if (g.cloudLt !== undefined) f.setGroup({ ...g, cloudLt: undefined });
+    f.factsChanged();
   }
 
   stop(): void {
@@ -106,7 +116,7 @@ export class Sync {
       do {
         this.again = false;
         try {
-          await this.exchange();
+          await this.exchange().catch((e: unknown) => { if (!(e instanceof Forgotten)) throw e; this.afresh(); this.place.emit({ type: "notice", text: "The cloud was emptied or put back from a backup, so everything is compared with it once more. Nothing here is lost." }); return this.exchange(); });
           const [one, ...more] = this.stuck, large = this.place.live().filter((d) => d.refused === d.stamp);
           if (one) { this.fails++; this.set({ state: "offline", pending: Math.max(this.waiting().length, this.stuck.size), at: Date.now(), error: `${one[0]} couldn't be synced: ${one[1].replace(/\.$/, "")}.${more.length ? ` The same goes for ${more.length} more.` : ""} Everything else is in step, and it is tried again.` }); this.kick(Math.min(60_000, 2000 * 2 ** Math.min(this.fails, 5))); }
           else { this.fails = 0; this.set({ state: "ok", pending: this.waiting().length, at: Date.now(), ...(large.length ? { error: `${baseOf(large[0]!.path)}${large.length > 1 ? ` and ${large.length - 1} more are` : " is"} too large for the cloud, and only on this computer. Everything else is synced.` } : {}) }); }
@@ -137,11 +147,13 @@ export class Sync {
 
     // Names, places and groups go first, so a new document always has a group to land in.
     const used = new Set(f.live().map((d) => d.grp)), groups = [...f.groups.values()].filter((g) => g.lt > (g.cloudLt ?? -1) && (used.has(g.id) || g.cloudLt !== undefined)), metas = f.live().filter((d) => d.cloud && d.lt > d.cloud.lt);
-    if (groups.length || metas.length) {
-      const sent = metas.map(metaOf);
-      await this.call("POST", "/meta", { json: { docs: sent, groups: groups.map(({ cloudLt: _, hold: _h, ...g }) => g) } });
-      for (const g of groups) { const now = f.groups.get(g.id); if (now) f.setGroup({ ...now, cloudLt: Math.max(now.cloudLt ?? 0, g.lt) }); }
-      for (const m of sent) { const d = f.docs.get(m.id); if (d?.cloud) f.set(d, { cloud: { ...d.cloud, lt: Math.max(d.cloud.lt, m.lt) } }); }
+    // In lots, so that rearranging a very large wall doesn't have to arrive all at once or not at all.
+    for (let g = 0, m = 0; g < groups.length || m < metas.length; ) {
+      const some = groups.slice(g, g + LOT), sent = g + LOT < groups.length ? [] : metas.slice(m, m + LOT).map(metaOf);
+      g += some.length; m += sent.length;
+      await this.call("POST", "/meta", { json: { docs: sent, groups: some.map(({ cloudLt: _, hold: _h, ...q }) => q) } });
+      for (const g of some) { const now = f.groups.get(g.id); if (now) f.setGroup({ ...now, cloudLt: Math.max(now.cloudLt ?? 0, g.lt) }); }
+      for (const m of sent) { const d = f.docs.get(m.id); if (d?.cloud) { const { was: _, ...rest } = d.cloud; f.set(d, { cloud: { ...rest, lt: Math.max(rest.lt, m.lt), ...(there(d) === m.path ? {} : { was: m.path }) } }); } }
     }
 
     for (const t of [...f.tombs]) {
@@ -182,23 +194,28 @@ export class Sync {
 
   private async pull(): Promise<void> {
     const f = this.place;
-    const c = (await (await this.call("GET", `/changes?since=${f.link!.cursor}`)).json()) as Changes;
-    const touched = new Set<string>();
-    for (const g of c.groups) this.takeGroup(g, touched);
-    // Fetch several files at once, but let them land one at a time. What couldn't land the last time is tried again.
-    const queue = [...new Map([...(f.link!.held ?? []), ...c.docs].map((r) => [r.id, r])).values()];
-    f.link!.held = [...queue];
-    await Promise.all(Array.from({ length: 4 }, async () => { for (let r = queue.shift(); r; r = queue.shift()) await this.land(r); }));
-    if (touched.size) await f.run(async () => f.publish([], touched));
-    f.link!.cursor = c.seq;
+    // What couldn't land the last time is tried again, once.
+    for (let more = true, held = f.link!.held ?? []; more && !this.stopped; held = []) {
+      const c = (await (await this.call("GET", `/changes?since=${f.link!.cursor}&most=${PAGE}&epoch=${f.link!.epoch ?? ""}`)).json()) as Changes, touched = new Set<string>(), link = f.link!;
+      if (c.seq < link.cursor || (c.epoch && link.epoch && c.epoch !== link.epoch)) throw new Forgotten();
+      if (c.epoch) link.epoch = c.epoch;
+      for (const g of c.groups) this.takeGroup(g, touched);
+      // Fetch several files at once, but let them land one at a time.
+      const queue = [...new Map([...held, ...c.docs].map((r) => [r.id, r])).values()];
+      let next = 0;
+      await Promise.all(Array.from({ length: 4 }, async () => { while (next < queue.length) await this.land(queue[next++]!); }));
+      if (touched.size) await f.run(async () => f.publish([], touched));
+      // Only now has everything up to here been heard. If the app ends before this, it asks again.
+      f.link!.cursor = c.seq; more = !!c.more;
+      f.factsChanged();
+    }
   }
 
   /** Takes one row, or keeps it for later if this computer can't follow it right now, for example because a folder can't be written to. */
   private async land(row: Doc): Promise<void> {
-    const { link } = this.place, rest = () => (link!.held ?? []).filter((r) => r.id !== row.id);
-    try { await this.take(row); link!.held = rest(); }
-    catch (e) { if (allOver(e)) throw e; link!.held = [...rest(), row]; this.stuck.set(baseOf(row.path), message(e)); }
-    this.place.factsChanged();
+    const link = this.place.link!, off = () => { if (link.held?.some((r) => r.id === row.id)) { link.held = link.held.filter((r) => r.id !== row.id); this.place.factsChanged(); } };
+    try { await this.take(row); off(); }
+    catch (e) { if (allOver(e)) throw e; off(); link.held = [...(link.held ?? []), row]; this.stuck.set(baseOf(row.path), message(e)); this.place.factsChanged(); }
   }
 
   private takeGroup(sent: Group, touched: Set<string>): void {
@@ -214,6 +231,8 @@ export class Sync {
     if (!isId(sent.id) || !isPath(sent.path)) return; // no wall writes such a row
     const row = soundRow(sent), f = this.place, agreed = { rev: row.rev, hash: row.hash, lt: row.lt };
     const known = f.docs.get(row.id);
+    // Most of the news is about what this computer sent itself.
+    if (known?.cloud && !row.gone && row.rev === known.cloud.rev && row.hash === known.cloud.hash && row.lt === known.cloud.lt && row.lt === known.lt && !known.cloud.was && row.path === there(known)) return;
     if (!known) {
       const tomb = f.tombs.find((t) => t.id === row.id);
       // The texts of a Scrivener project come with the project, not one by one.
@@ -242,13 +261,17 @@ export class Sync {
       });
       return;
     }
-    const bytes = row.hash !== known.cloud?.hash && row.hash !== (known.hash || (await this.hashHere(known))) ? await this.fetchFile(row.hash) : null;
+    // Without anything agreed: if the cloud has what this document was here once, the one here came after it, and goes up.
+    const here = known.cloud ? "" : known.hash || (await this.hashHere(known)), unlike = !!here && row.hash !== here, older = unlike && (await f.versions(known.id).then((all) => all.some((v) => v.hash === row.hash), () => false));
+    // Or the other way round: what is here is an earlier version there, so nothing is lost if the later one takes its place.
+    const safe = unlike && !older && ((await (await this.call("GET", `/docs/${row.id}/versions`)).json()) as Version[]).some((v) => v.hash === here) ? here : "";
+    const bytes = !older && row.hash !== known.cloud?.hash && row.hash !== (known.hash || (await this.hashHere(known))) ? await this.fetchFile(row.hash) : null;
     await f.run(async () => {
       const d = f.docs.get(row.id);
       if (!d) return;
       let changed = false;
       if (bytes) {
-        if (!(await f.replaceNow(d, bytes, row))) {
+        if (!(await f.replaceNow(d, bytes, row, safe))) {
           const copy = await f.keepCopyNow(d);
           await f.overwriteNow(d, bytes, row);
           f.emit({ type: "notice", tone: "warn", text: `${baseOf(d.path)} was changed here and on ${row.by}. Both are on the wall: this computer's version is now ${baseOf(copy.path)}.` });
@@ -256,15 +279,18 @@ export class Sync {
         changed = true;
       }
       let wrong: unknown = null, name = d.cloud?.name;
-      const heard = d.cloud?.lt ?? 0, was = d.lt;
-      if (row.lt > d.lt || (d.cloud && d.lt <= heard && row.lt !== d.lt)) {
-        if (!sameName(row.path, d)) { const as = nameHere(row.path); try { await f.moveFile(d, as, true); } catch (e) { wrong = e; } if (d.path === as) name = as === row.path ? undefined : [row.path, as]; }
-        else if (row.path !== d.path) name = [row.path, d.path];
-        else name = undefined;
-        f.set(d, { grp: row.grp, col: row.col, ord: row.ord, rows: row.rows, fit: row.fit, min: row.min, ...shaped(row), lt: wrong ? was : row.path === d.path || name?.[1] === d.path ? row.lt : f.now(row.lt) });
-        changed = true;
+      const heard = d.cloud?.lt ?? 0, lt = d.lt, was = d.cloud?.was, mine = there(d), later = row.lt > lt || (!!d.cloud && lt <= heard && row.lt !== lt);
+      // The name and the place are two questions: somebody may have moved the window here while somebody else gave the file a new name there.
+      if (sameName(row.path, d)) name = row.path === d.path ? undefined : [row.path, d.path];
+      else if (named(d.cloud && (was ?? mine), mine, row.path, !later) === row.path) {
+        const as = nameHere(row.path);
+        try { await f.moveFile(d, as, true); changed = true; } catch (e) { wrong = e; }
+        if (d.path === as) name = as === row.path ? undefined : [row.path, as];
       }
-      f.set(d, { rev: row.rev, cloud: { ...agreed, lt: wrong ? heard : row.lt, stamp: d.cloud?.hash === row.hash ? d.cloud.stamp : d.hash === row.hash ? d.stamp : "", ...(name ? { name } : {}) } });
+      if (later) { f.set(d, { grp: row.grp, col: row.col, ord: row.ord, rows: row.rows, fit: row.fit, min: row.min, ...shaped(row) }); changed = true; }
+      const cloud = { ...agreed, lt: wrong ? heard : row.lt, stamp: d.cloud?.hash === row.hash ? d.cloud.stamp : d.hash === row.hash ? d.stamp : "", ...(name ? { name } : {}) }, agree = there({ ...d, cloud }) === row.path;
+      // If the name here is another one, the cloud has to hear about it, and that takes a later time than its own.
+      f.set(d, { rev: row.rev, lt: wrong ? lt : agree ? Math.max(row.lt, later ? 0 : lt) : f.now(Math.max(row.lt, lt)), cloud: { ...cloud, ...(wrong ? (was ? { was } : {}) : agree ? {} : { was: row.path }) } });
       if (changed) f.publish([d.id]);
       if (wrong) throw wrong;
     });
@@ -278,16 +304,17 @@ export class Sync {
     const { bytes, stamp } = got, hash = await sha256(bytes), meta = metaOf(d);
     // Only its date changed.
     if (d.cloud && hash === d.cloud.hash) { f.set(d, { cloud: { ...d.cloud, stamp } }); return; }
-    const r = await this.call("PUT", `/docs/${d.id}?base=${d.cloud?.rev ?? 0}&hash=${hash}`, {
-      body: bytes, ok: [409, 413], headers: d.cloud?.rev ? {} : { "x-wall-meta": encodeURIComponent(JSON.stringify(meta)) },
+    const r = await this.call("PUT", `/docs/${d.id}?base=${d.cloud?.rev ?? 0}&hash=${hash}&at=${Math.floor(d.at)}`, {
+      body: bytes, ok: [409, 410, 413], headers: d.cloud?.rev ? {} : { "x-wall-meta": encodeURIComponent(JSON.stringify(meta)) },
     });
     if (r.status === 413) { f.emit({ type: "notice", tone: "warn", text: `${baseOf(d.path)} stays on this computer: ${await errorText(r)}` }); f.set(d, { refused: stamp }); return; }
+    if (r.status === 410) throw new Forgotten();
     const row = (await r.json()) as Doc;
     if (r.status === 409) return this.land(row);
     await f.run(async () => {
       const now = f.docs.get(d.id);
       if (!now) return;
-      f.set(now, { rev: row.rev, cloud: { rev: row.rev, hash: row.hash, lt: now.cloud?.lt ?? meta.lt, stamp, ...(now.cloud?.name ? { name: now.cloud.name } : {}) } });
+      f.set(now, { rev: row.rev, cloud: { rev: row.rev, hash: row.hash, lt: now.cloud?.lt ?? meta.lt, stamp, ...(now.cloud?.name ? { name: now.cloud.name } : {}), ...(now.cloud ? (now.cloud.was ? { was: now.cloud.was } : {}) : there(now) !== meta.path ? { was: meta.path } : {}) } });
       this.learnt.add(d.id);
     });
   }
@@ -317,11 +344,18 @@ export class Sync {
   /** The cloud rings when something changes. If the line drops, the slow check still catches up. */
   private listen(): void {
     if (this.stopped) return;
-    let alive = true;
+    let alive = true, first = true;
     try {
       const ws = new WebSocket(`${this.url.replace(/^http/, "ws")}/api/w/${this.place.id}/ws`, { headers: { authorization: `Bearer ${this.key}` } } as unknown as string[]);
       this.socket = ws;
-      ws.onmessage = (e) => { alive = true; if (e.data !== "pong" && (JSON.parse(String(e.data)) as { seq: number }).seq > (this.place.link?.cursor ?? 0)) this.kick(50); };
+      ws.onmessage = (e) => {
+        alive = true;
+        if (e.data === "pong") return;
+        // The first thing it says is where it is now. If that is before what was heard already, it has forgotten something.
+        const { seq } = JSON.parse(String(e.data)) as { seq: number }, cursor = this.place.link?.cursor ?? 0;
+        if (first ? seq !== cursor : seq > cursor) this.kick(50);
+        first = false;
+      };
       ws.onclose = () => { if (this.socket === ws && !this.stopped) setTimeout(() => this.listen(), 5000); };
       ws.onerror = () => {};
     } catch { setTimeout(() => this.listen(), 15_000); }

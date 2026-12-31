@@ -4,7 +4,6 @@
 import { boxOf, CLOSED, isShut, likeOf, SETS, toBox, toSet } from "../shared/things.ts";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import * as fs from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
@@ -14,11 +13,15 @@ import { insights, sameFiles } from "../shared/insights.ts";
 import { baseOf, canEdit, cleanPath, dirOf, extOf, kindOf, titleOf } from "../shared/paths.ts";
 import { inTurn } from "../shared/place.ts";
 import type { Did, Listed, Op, Proposals } from "../shared/proposals.ts";
+import { type Answer, byName, everywhere, type Left, Names, parse, worth } from "../shared/find.ts";
+import { holds } from "../shared/rules.ts";
+import { addTo, byFolder, keyIn, makeView, MOST_LINES, readView, VIEW } from "../shared/views.ts";
 import { shapeGuide, wrongShape } from "../shared/shape.ts";
 import { readText } from "../shared/text.ts";
 import { type Level, toolNamed } from "../shared/tools.ts";
 import type { Doc } from "../shared/types.ts";
 import { type FromBridge, keyFile, meeting, type ToBridge } from "./bridge.ts";
+import { swap } from "./own.ts";
 
 export interface Allowed { on: boolean; level: Level; /** Paths that begin with the id of a storage. Empty means everything on the wall. */ folders: string[] }
 interface Wrote { id: string; before: string; after: string }
@@ -33,7 +36,7 @@ export interface Around {
   hub(): Hub | null;
   /** Where suggestions are kept until somebody answers. */
   proposals(): Proposals | null;
-  find(q: string): { id: string; n: number }[];
+  find(q: string, parts: Left[]): Answer[] | Promise<Answer[]>;
   /** The words of a document that was read before. */
   words(id: string): string | undefined;
   /** Word files as clean text, by the reader in Blood. */
@@ -56,6 +59,7 @@ export class Agents {
   private server: Server | null = null;
   private here = new Map<Socket, string>();
   private log: Entry[] = [];
+  private names = new Names();
   private key = "";
 
   constructor(o: Around, allowed: Partial<Allowed> | undefined) {
@@ -130,12 +134,19 @@ export class Agents {
   private inside(part: string, p: string): boolean { return !this.allowed.folders.length || this.allowed.folders.some((f) => `${part}/${p}`.startsWith(f)); }
   private docs(): Doc[] { return this.hub().places.flatMap((p) => p.live().filter((d) => this.inside(p.id, d.path)).map((d) => ({ ...d, part: p.id }))); }
   private doc(id: unknown): Doc { const p = typeof id === "string" ? this.hub().of(id) : undefined, d = p?.docs.get(id as string); if (!p || !d || d.gone || !this.inside(p.id, d.path)) throw new No(`There is no document with the id ${String(id).slice(0, 60)}. Take ids from search or list_folder.`); return { ...d, part: p.id }; }
+  /** The storages in which an agent may see anything at all. */
+  private places() { return this.hub().places.filter((p) => !this.allowed.folders.length || this.allowed.folders.some((f) => f.startsWith(`${p.id}/`))); }
+  /** Whether everything a change was about lies where an agent may look. */
+  private mine(e: Entry): boolean {
+    const u = e.undo!, within = (id: string, more: string[] = []) => { const p = this.hub().of(id), d = p?.docs.get(id); return !!p && !!d && [d.path, ...more].every((q) => this.inside(p.id, q)); };
+    return !this.allowed.folders.length || ((u.moves ?? []).every((m) => within(m.id, [m.from, m.to])) && [u.wrote ?? []].flat().every((w) => within(w.id)) && [u.made ?? []].flat().every((id) => within(id)));
+  }
   private nameOf(part: string): string { return this.hub().held.get(part)!.place.name; }
   private pathOf(d: Doc): string { return `${this.nameOf(d.part!)}/${d.path}`; }
   private short = (d: Doc) => ({ id: d.id, title: titleOf(d.path), path: this.pathOf(d), changed: d.at ? new Date(d.at).toISOString().slice(0, 10) : undefined });
   /** "Storage/Folder/Name.md" as a storage and a path in it. */
   private place(full: unknown): { part: string; path: string } {
-    const s = String(full).trim().replace(/^\/+/, ""), all = this.hub().places, p = all.filter((q) => s === q.name || s.startsWith(`${q.name}/`)).sort((a, b) => b.name.length - a.name.length)[0] ?? (all.length === 1 ? all[0] : undefined);
+    const s = String(full).trim().replace(/^\/+/, ""), all = this.places(), p = all.filter((q) => s === q.name || s.startsWith(`${q.name}/`)).sort((a, b) => b.name.length - a.name.length)[0] ?? (all.length === 1 ? all[0] : undefined);
     if (!p) throw new No(`Begin with the name of a storage: ${all.map((q) => q.name).join(", ")}.`);
     const rel = s === p.name ? "" : s.startsWith(`${p.name}/`) ? s.slice(p.name.length + 1) : s;
     if (rel.split("/").some((q) => q === ".." || q.startsWith("."))) throw new No("A path can't leave its storage or lead to hidden files.");
@@ -149,6 +160,13 @@ export class Agents {
     t.path = cleanPath(t.path, (dir) => dirs.has(dir));
     if (!this.inside(t.part, t.path)) throw new No("That folder isn't one the person has given to agents.");
     return t;
+  }
+  /** A shared view, as the list of the documents in it. Those that the person or the agent can't open are only counted. */
+  private async view(d: Doc): Promise<unknown> {
+    const v = readView((await this.hub().read(d.id)).bytes);
+    if (!v) throw new No("That file isn't a view that can be read here.");
+    const lines = [...v.docs.values()].filter((l) => !l.gone), ids = new Set(lines.map((l) => l.id)), keys = new Set(lines.map((l) => l.key)), all = this.docs().filter((q) => ids.has(q.id) || keys.has(keyIn(v.id, d, q)) || (v.rule && q.part === d.part && kindOf(q.path) !== "view" && holds({ when: v.rule }, q.path)));
+    return { id: d.id, view: titleOf(d.path), by: v.by, note: v.note, ...(v.rule ? { fills_itself_with: v.rule } : { closed: Math.max(0, lines.length - all.length) }), documents: all.slice(0, 1000).map((q) => this.short(q)), ...(all.length > 1000 ? { more: all.length - 1000 } : {}), url: this.url(d) };
   }
   private taken(part: string, p: string, but?: string): boolean { const d = this.hub().held.get(part)!.place.at(p, true); return !!d && d.id !== but; }
 
@@ -214,7 +232,7 @@ export class Agents {
   private saving: Promise<void> = Promise.resolve();
   /** Settles when everything is written down. */
   saved(): Promise<void> { return this.saving.catch(() => {}); }
-  private save(): Promise<void> { return (this.saving = this.saving.catch(() => {}).then(async () => { await fs.writeFile(`${this.logFile}.tmp`, JSON.stringify(this.log), { mode: 0o600 }); await fs.rename(`${this.logFile}.tmp`, this.logFile); })); }
+  private save(): Promise<void> { return (this.saving = this.saving.catch(() => {}).then(async () => { await swap(this.logFile, JSON.stringify(this.log)); })); }
 
   /** Each storage keeps the suggestions about its own files, so there is one for each. */
   private async suggestMoves(by: string, title: string, moves: { d: Doc; to: { part: string; path: string } }[]): Promise<unknown> {
@@ -258,7 +276,7 @@ export class Agents {
     }
     // Even what an agent made is only set aside. Someone may have written in it.
     const files = [made ?? []].flat();
-    for (const id of files) { const d = live(id); if (!d) wrong.push("It isn't on the wall any more."); else await hub.patch([{ id, path: `${ASIDE}/${baseOf(d.path)}` }], []); }
+    for (const id of files) { const d = live(id); if (!d) wrong.push("It isn't on the wall any more."); else await hub.patch([{ id, path: aside(d.path) }], []); }
     if (wrong.length && wrong.length === texts.length + files.length && !moves) throw new No(wrong[0]!);
     e.undone = true;
     if (e.from) await this.o.proposals()?.undone(e.from.id, e.from.ops).catch(() => {});
@@ -272,7 +290,7 @@ export class Agents {
     overview: async () => {
       const docs = this.docs(), kinds: Record<string, number> = {}, folders = new Map<string, number>();
       for (const d of docs) { const k = extOf(d.path) || "other"; kinds[k] = (kinds[k] ?? 0) + 1; for (let q = dirOf(this.pathOf(d)); q; q = dirOf(q)) if (q.split("/").length <= 3) folders.set(q, (folders.get(q) ?? 0) + 1); }
-      return { storages: this.hub().parts().map((p) => ({ name: p.name, documents: docs.filter((d) => d.part === p.id).length, state: p.state })), documents: docs.length, kinds, folders: [...folders].sort((a, b) => b[1] - a[1]).slice(0, 80).map(([p, n]) => ({ path: p, documents: n })), worth_a_look: insights(docs, []).map((i) => ({ what: i.title, about: i.about, documents: i.ids.length, for_example: i.ids.slice(0, 5).map((id) => this.pathOf(docs.find((d) => d.id === id)!)) })), newest: [...docs].sort((a, b) => b.at - a.at).slice(0, 12).map(this.short), you_may: ["look", "suggest changes, and the person is asked each time", "change files"][this.allowed.level] };
+      return { storages: this.hub().parts().filter((p) => this.places().some((q) => q.id === p.id)).map((p) => ({ name: p.name, documents: docs.filter((d) => d.part === p.id).length, state: p.state })), documents: docs.length, kinds, folders: [...folders].sort((a, b) => b[1] - a[1]).slice(0, 80).map(([p, n]) => ({ path: p, documents: n })), worth_a_look: insights(docs, []).map((i) => ({ what: i.title, about: i.about, documents: i.ids.length, for_example: i.ids.slice(0, 5).map((id) => this.pathOf(docs.find((d) => d.id === id)!)) })), newest: [...docs].sort((a, b) => b.at - a.at).slice(0, 12).map(this.short), you_may: ["look", "suggest changes, and the person is asked each time", "change files"][this.allowed.level] };
     },
     list_folder: async (a) => {
       const docs = this.docs(), from = Math.max(0, Math.floor(Number(a.from) || 0));
@@ -283,15 +301,18 @@ export class Agents {
       return { folders: from ? [] : [...new Set(rest.filter((q) => q.rel.includes("/")).map((q) => q.rel.slice(0, q.rel.indexOf("/"))))].sort(), documents: own.slice(from, from + 200).map(this.short), ...(own.length > from + 200 ? { go_on_from: from + 200 } : {}) };
     },
     search: async (a) => {
-      const q = String(a.query).trim(), docs = new Map(this.docs().map((d) => [d.id, d])), low = q.toLowerCase(), hits = new Map<string, number>();
-      if (!q) throw new No("What should it look for?");
-      for (const d of docs.values()) if (d.path.toLowerCase().includes(low)) hits.set(d.id, titleOf(d.path).toLowerCase().includes(low) ? 1000 : 500);
-      for (const f of this.o.find(q)) if (docs.has(f.id)) hits.set(f.id, (hits.get(f.id) ?? 0) + Math.max(1, f.n));
-      const best = [...hits].sort((x, y) => y[1] - x[1]).slice(0, 40), re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+"), "i");
-      return { results: best.map(([id]) => { const d = docs.get(id)!, t = this.o.words(id) ?? "", at = t.search(re); return { id, title: titleOf(d.path), url: this.url(d), path: this.pathOf(d), ...(at >= 0 ? { text: t.slice(Math.max(0, at - 90), at + 160).replace(/\s+/g, " ").trim() } : {}) }; }), ...(hits.size > 40 ? { more: hits.size - 40 } : {}) };
+      const text = String(a.query).trim(), q = parse(text), docs = this.docs(), byId = new Map(docs.map((d) => [d.id, d]));
+      if (!text) throw new No("What should it look for?");
+      if (q.wrong) throw new No(q.wrong);
+      if (!q.any.length && !q.not.length && !q.sieved) throw new No("There is nothing in that to look for.");
+      const by = byName(q, docs.map((d) => ({ id: d.id, name: this.names.of(d.id, this.pathOf(d)), at: d.at }))), { found, no, share } = await everywhere(by, (t, parts) => this.o.find(t, parts));
+      const ids = [...new Set([...by.all, ...found.keys()])].filter((id) => byId.has(id) && !no.has(id)), how = new Map(ids.map((id) => [id, worth(by.all.has(id) && !!q.any.length, found.get(id))])), top = ids.sort((x, y) => how.get(y)! - how.get(x)! || byId.get(y)!.at - byId.get(x)!.at).slice(0, 40);
+      return { results: top.map((id) => { const d = byId.get(id)!, bit = found.get(id)?.bit; return { id, title: titleOf(d.path), url: this.url(d), path: this.pathOf(d), ...(bit ? { text: bit } : {}) }; }), ...(ids.length > 40 ? { more: ids.length - 40 } : {}), ...(share !== null ? { note: `Only about ${share} percent could be looked through in time. A longer piece of plain text in the pattern makes it faster.` } : {}) };
     },
     fetch: async (a) => {
-      const d = this.doc(a.id), text = await this.text(d), from = Math.max(0, Math.floor(Number(a.from) || 0)), part = text.slice(from, from + PART);
+      const d = this.doc(a.id);
+      if (kindOf(d.path) === "view") return this.view(d);
+      const text = await this.text(d), from = Math.max(0, Math.floor(Number(a.from) || 0)), part = text.slice(from, from + PART);
       return { id: d.id, title: titleOf(d.path), text: part || "FileWall has no text for this file. It may be a picture, a recording or a scan.", url: this.url(d), metadata: { path: this.pathOf(d), kind: extOf(d.path), size: d.size, changed: d.at ? new Date(d.at).toISOString() : null, letters: text.length, ...(text.length > from + PART ? { go_on_from: from + PART } : {}) } };
     },
     looking_at: async (_, by) => {
@@ -360,9 +381,9 @@ export class Agents {
       return (await this.suggestMoves(by, say, moves)) ?? this.move(by, moves, moves.length === 1 ? `Moved ${titleOf(moves[0]!.d.path)} to ${moves[0]!.to.path}` : `Moved or renamed ${moves.length} documents`);
     },
     set_aside: async (a, by) => {
-      const docs = [...new Set(a.ids as string[])].map((id) => this.doc(id)).filter((d) => !d.path.startsWith(`${ASIDE}/`)), seen = new Set<string>();
+      const docs = [...new Set(a.ids as string[])].map((id) => this.doc(id)).filter((d) => baseOf(dirOf(d.path)) !== ASIDE), seen = new Set<string>();
       if (!docs.length) throw new No("They are set aside already.");
-      const moves = docs.map((d) => { let p = `${ASIDE}/${d.path}`; for (let n = 2; this.taken(d.part!, p) || seen.has(`${d.part}/${p.toLowerCase()}`); n++) p = `${ASIDE}/${d.path.replace(/(\.[^./]+)?$/, ` ${n}$1`)}`; seen.add(`${d.part}/${p.toLowerCase()}`); return { d, to: { part: d.part!, path: p } }; });
+      const moves = docs.map((d) => { let p = aside(d.path); for (let n = 2; this.taken(d.part!, p) || seen.has(`${d.part}/${p.toLowerCase()}`); n++) p = aside(d.path.replace(/(\.[^./]+)?$/, ` ${n}$1`)); seen.add(`${d.part}/${p.toLowerCase()}`); return { d, to: { part: d.part!, path: p } }; });
       return (await this.suggestMoves(by, `set aside ${docs.length === 1 ? titleOf(docs[0]!.path) : `${docs.length} documents`}`, moves)) ?? this.move(by, moves, `Set aside ${docs.length === 1 ? titleOf(docs[0]!.path) : `${docs.length} documents`}`);
     },
     group: async (a, by) => {
@@ -372,6 +393,15 @@ export class Agents {
       await this.o.ask("group", by, { ids: docs.map((d) => d.id), name, columns: Math.min(60, Math.max(0, Math.floor(Number(a.columns) || 0))) });
       this.note(by, `Put ${docs.length} documents side by side${name ? `: ${name}` : ""}`);
       return "They hang side by side now. The person can undo it on the wall.";
+    },
+    save_view: async (a, by) => {
+      const t = this.target(`${String(a.path).replace(/\.wall$/i, "")}.${VIEW}`), docs = [...new Set(a.ids as string[])].map((id) => this.doc(id)).filter((d) => kindOf(d.path) !== "view"), name = titleOf(t.path), there = this.hub().held.get(t.part)!.place.at(t.path, true);
+      if (!docs.length) throw new No("Which documents?");
+      if (docs.length > MOST_LINES) throw new No(`A view holds up to ${MOST_LINES.toLocaleString("en")} documents.`);
+      await this.may(by, `${there ? "add" : "save a view of"} ${docs.length === 1 ? "one document" : `${docs.length} documents`} ${there ? "to the view" : "as"} ${this.nameOf(t.part)}/${t.path}`, docs.map((d) => d.path));
+      if (there) { const n = await addTo(this.hub(), { ...there, part: t.part }, docs); return n ? { id: there.id, added: n, change: this.note(by, `Added ${n === 1 ? "a document" : `${n} documents`} to the view ${name}`) } : "They are all in it already."; }
+      const { doc } = await makeView(this.hub(), { name, head: { by, note: String(a.note ?? "") }, ...byFolder(docs), dir: dirOf(t.path), part: t.part, docOf: (id) => docs.find((d) => d.id === id) });
+      return { id: doc.id, path: `${this.nameOf(t.part)}/${doc.path}`, documents: docs.length, change: this.note(by, `Saved the view ${name}`, { made: doc.id }) };
     },
     layout: async (a, by) => {
       const ids = Array.isArray(a.ids) && a.ids.length ? (a.ids as string[]).map((id) => this.doc(id).id) : null, dir = !ids && a.folder ? this.place(a.folder) : null, all = ids ?? (dir ? this.docs().filter((d) => d.part === dir.part && (!dir.path || d.path.startsWith(`${dir.path}/`))).map((d) => d.id) : ((await this.o.ask("where", by, null)) as { seen: string[] }).seen.filter((id) => this.docs().some((d) => d.id === id)));
@@ -406,7 +436,12 @@ export class Agents {
       return { suggestions: mine.slice(0, 100).map((l) => ({ number: l.id.slice(0, 8), by: l.by, about: l.say, when: new Date(l.at).toISOString(), state: stateOf(l) })), ...(mine.length > 100 ? { more: mine.length - 100 } : {}) };
     },
     undo: async (a, by) => {
-      const n = a.number === undefined || a.number === null ? undefined : Number(a.number), e = n === undefined ? this.log.findLast((q) => q.undo && !q.undone) : this.log.find((q) => q.n === n);
+      // Without a number it is the newest change. If that can't be taken back here, an older one isn't what was meant.
+      const newest = this.log.findLast((q) => !q.undone && !q.say.startsWith("Undid: ") && (!q.undo || this.mine(q)));
+      if ((a.number === undefined || a.number === null) && newest && !newest.undo) throw new No("The newest change was to the wall and not to a file, so it can't be taken back here. The person can do that on the wall. To take back an earlier change to a file, give its number.");
+      const n = a.number === undefined || a.number === null ? undefined : Number(a.number), e = n === undefined ? this.log.findLast((q) => q.undo && !q.undone && this.mine(q)) : this.log.find((q) => q.n === n);
+      if (e?.undo && !this.mine(e)) throw new No(`Change ${n} can't be undone.`);
+      if (!e && n === undefined) throw new No("There is nothing to undo.");
       if (e?.undo) await this.may(by, `undo: ${e.say}`, []);
       return this.undo(e?.n ?? n, by);
     },
@@ -420,9 +455,11 @@ export class Agents {
   }
 }
 
+/** Beside where it was, so that the same people can read it as before. */
+const aside = (p: string): string => { const dir = dirOf(p); return `${dir ? `${dir}/` : ""}${ASIDE}/${baseOf(p)}`; };
 /** What was done, in the words of the list. */
 function toldAs(ops: Op[], say: string): string {
-  const one = ops.length === 1 ? ops[0]! : null, aside = ops.every((o) => o.do === "move" && o.to.startsWith(`${ASIDE}/`));
+  const one = ops.length === 1 ? ops[0]! : null, aside = ops.every((o) => o.do === "move" && baseOf(dirOf(o.to)) === ASIDE);
   if (aside) return `Set aside ${one ? titleOf(one.path) : `${ops.length} documents`}`;
   if (ops.every((o) => o.do === "move")) return one && one.do === "move" ? `Moved ${titleOf(one.path)} to ${one.to}` : `Moved or renamed ${ops.length} documents`;
   if (one) return `${one.do === "create" ? "Created" : "Edited"} ${titleOf(one.path)}`;

@@ -1,5 +1,19 @@
 {
   "extends": "../tsconfig.json",
-  "compilerOptions": { "lib": ["es2024"], "types": ["@cloudflare/workers-types"] },
-  "include": [".", "../shared"]
+  "compilerOptions": {
+    "lib": [
+      "es2024"
+    ],
+    "types": [
+      "@cloudflare/workers-types"
+    ]
+  },
+  "include": [
+    ".",
+    "../shared"
+  ],
+  "exclude": [
+    "server.ts",
+    "run.ts"
+  ]
 }

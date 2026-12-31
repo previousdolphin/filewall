@@ -56,6 +56,11 @@ export function tags(xml: string, name: string): string[] {
   for (const m of xml.matchAll(re)) out.push(m[1] ?? "");
   return out;
 }
+/** Whether a list arrived to its very end. A line can break off in the middle without anybody saying so, and what is missing then would look deleted. */
+export function whole(xml: string, name: string): string {
+  if (!new RegExp(`(?:</(?:[\\w-]+:)?${name}\\s*>|<(?:[\\w-]+:)?${name}[^>]*/>)\\s*$`, "i").test(xml.slice(-400))) throw new NetError(502, "the list of files arrived incomplete");
+  return xml;
+}
 export const tag = (xml: string, name: string): string | null => { const t = tags(xml, name)[0]; return t === undefined ? null : unescape(t.trim()); };
 
 /** Runs a job for each thing in a list that may still grow, a few at a time. */

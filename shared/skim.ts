@@ -10,6 +10,7 @@ import { extOf, kindOf } from "./paths.ts";
 import { isPlay, playRuns, playText, readPlay } from "./play.ts";
 import { pptText, readPpt } from "./ppt.ts";
 import { really } from "./really.ts";
+import { readView, wordsOf } from "./views.ts";
 import { readRtf } from "./rtf.ts";
 import { readCsv, readTables, type Table } from "./sheets.ts";
 import { type Mark, type Run, setPage, SKETCH_H, SKETCH_W, STEP, writeMarks } from "./sketch.ts";
@@ -19,10 +20,10 @@ import { isZip, wordsIn, Zip } from "./zip.ts";
 export interface Skim { text: string; pages: number; look: string }
 
 /** Goes up when reading gets better, so that everything is read again. */
-export const HOW = 6;
+export const HOW = 7;
 const MB = 1024 * 1024, MOST_TEXT = 1.5 * MB;
 /** The largest file of each kind that is worth reading ahead of time. */
-const READS: Record<string, number> = { docx: 60 * MB, md: 3 * MB, txt: 25 * MB, html: 4 * MB, pdf: 120 * MB, sheet: 12 * MB, slides: 120 * MB, rtf: 12 * MB, odt: 40 * MB, epub: 60 * MB, doc: 30 * MB, iwork: 80 * MB, play: 12 * MB, mail: 30 * MB };
+const READS: Record<string, number> = { docx: 60 * MB, md: 3 * MB, txt: 25 * MB, html: 4 * MB, pdf: 120 * MB, sheet: 12 * MB, slides: 120 * MB, rtf: 12 * MB, odt: 40 * MB, epub: 60 * MB, doc: 30 * MB, iwork: 80 * MB, play: 12 * MB, mail: 30 * MB, view: 8 * MB };
 export const skims = (path: string, size: number): boolean => size > 0 && size <= (READS[kindOf(path)] ?? 0);
 
 /** PDFs need a large library, so whoever reads them brings their own reader. */
@@ -31,11 +32,13 @@ export type PdfReader = (bytes: Uint8Array) => Promise<{ text: string; pages: nu
 export async function skim(path: string, bytes: Uint8Array, pdf?: PdfReader): Promise<Skim> {
   const kind = really(kindOf(path), bytes);
   if ((kind === "md" || kind === "rtf") && isZip(bytes)) bytes = await wordsIn(bytes);
-  const done = (text: string, pages: number, marks: Mark[]): Skim => ({ text: text.length > MOST_TEXT ? text.slice(0, MOST_TEXT) : text, pages: Math.max(1, pages), look: writeMarks(marks.slice(0, 400)) });
+  // One way to write é, whoever stores it.
+  const done = (all: string, pages: number, marks: Mark[], text = all.normalize("NFC")): Skim => ({ text: text.length > MOST_TEXT ? text.slice(0, MOST_TEXT) : text, pages: Math.max(1, pages), look: writeMarks(marks.slice(0, 400)) });
   if (kind === "docx") { const d = await readDocx(new Zip(bytes)), s = setPage(d.runs, d.sheet); return done(d.text, d.pages || s.pages, s.marks); }
   if (kind === "pdf") { if (!pdf) throw new Error("No reader."); const p = await pdf(bytes); return done(p.text, p.pages, p.marks); }
   if (kind === "md") { const { text } = readText(bytes), s = setPage(markdown(text)); return done(text, s.pages, s.marks); }
   if (isPlay(path)) { const l = readPlay(path, readText(bytes).text), s = setPage(playRuns(l)); return done(playText(l), s.pages, s.marks); }
+  if (kind === "view") { const v = readView(bytes); return done(v ? wordsOf(v) : "", 1, []); }
   if (kind === "mail") { const m = readMail(bytes), r = htmlRuns(mailHtml(m)), s = setPage(r, { w: 816, h: 1056, top: 64, right: 72, bottom: 0, left: 72 }); return done(mailText(m, (h) => htmlRuns(h).map((q) => q.text).join("\n")), s.pages, s.marks); }
   if (kind === "txt") { const { text } = readText(startOf(bytes, 2 * MOST_TEXT)), s = setPage(text.split("\n").slice(0, 4000).map((l) => ({ text: l.replace(/\t/g, "    "), size: 14, lead: 1.5, letter: 0.602, tone: 150, hanging: 0 }))); return done(text, s.pages, indents(text, s.marks)); }
   if (kind === "html") { const r = htmlRuns(readText(bytes).text), s = setPage(r, { w: 816, h: 1056, top: 24, right: 24, bottom: 0, left: 24 }); return done(r.map((q) => q.text).filter(Boolean).join("\n"), s.pages, s.marks); }

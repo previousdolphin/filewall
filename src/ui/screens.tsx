@@ -48,7 +48,7 @@ export function BringDown({ desk, back }: { desk: Bridge; back: () => void }) {
           </>
         ) : (
           <form onSubmit={(e) => void ask(e)}>
-            <label>Address of your cloud<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="filewall.yourname.workers.dev" autoCapitalize="off" spellCheck={false} required /></label>
+            <label>Address of your cloud<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="wall.example.com" autoCapitalize="off" spellCheck={false} required /></label>
             <label>Key<input type="password" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" required /></label>
             <button type="submit" className="main" disabled={busy}>{busy ? "Looking" : "Show my walls"}</button>
           </form>
@@ -70,11 +70,12 @@ export function SignIn({ done }: { done: () => void }) {
       <Pasteup />
       <section>
         <h1>Your wall</h1>
+        {!window.isSecureContext && <p className="wrong" role="alert">This address isn’t encrypted, so your key would travel in the open and the browser holds back what the wall needs. Open it with https in front, or on the computer it runs on.</p>}
         <p>Everything on it is private. Enter the key you got when you set up this cloud.</p>
         <form onSubmit={(e) => void go(e)}>
           <label>Key<input type="password" name="password" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="current-password" autoFocus required /></label>
           {wrong && <p className="wrong" role="alert">{wrong}</p>}
-          <button type="submit" className="main" disabled={busy}>{busy ? "Opening" : "Open the wall"}</button>
+          <button type="submit" className="main" disabled={busy || !window.isSecureContext}>{busy ? "Opening" : "Open the wall"}</button>
         </form>
       </section>
     </main>

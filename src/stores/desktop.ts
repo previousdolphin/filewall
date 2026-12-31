@@ -1,5 +1,5 @@
 import type { Doc, GroupPatch, MetaPatch, Place, Version } from "../../shared/types.ts";
-import type { Found, Look, PickSpot, StorageDesk, Store, StoreEvent, WallInfo, Written } from "./store.ts";
+import type { Answer, Left, Look, PickSpot, StorageDesk, Store, StoreEvent, WallInfo, Written } from "./store.ts";
 
 /** What the desktop app hands to the window. Everything else about the computer stays out of reach. */
 export interface Bridge {
@@ -42,13 +42,15 @@ export class DesktopStore implements Store {
   async remove(ids: string[]) { await this.bridge.call("remove", ids); }
   versions(id: string) { return this.bridge.call("versions", id) as Promise<Version[]>; }
   readVersion(id: string, hash: string) { return this.bridge.call("readVersion", id, hash) as Promise<Uint8Array>; }
-  find(q: string) { return this.bridge.call("find", q) as Promise<Found[]>; }
+  async find(q: string, parts: Left[], stop?: AbortSignal) { stop?.addEventListener("abort", () => void this.bridge.call("stopFind"), { once: true }); return (await this.bridge.call("find", q, parts)) as Answer[]; }
   same() { return this.bridge.call("same") as Promise<string[][]>; }
   themes() { return this.bridge.call("themes") as Promise<{ word: string; docs: number }[]>; }
   looks(ids: string[]) { return this.bridge.call("looks", ids) as Promise<Look[]>; }
   keepLook(id: string, stamp: string, look: Omit<Look, "id">) { void this.bridge.call("keepLook", id, stamp, look).catch(() => {}); }
   picture(id: string, large = false) { return this.bridge.call("picture", id, large) as Promise<string>; }
   confirmVanished(part: string) { void this.bridge.call("confirmVanished", part); }
+  async settle(part: string, who: string | null) { await this.bridge.call("settle", part, who); }
+  mayChange(id: string) { return this.bridge.call("mayChange", id) as Promise<boolean>; }
   syncNow() { void this.bridge.call("syncNow"); }
   on(fn: (e: StoreEvent) => void) { this.fns.add(fn); if (this.sync) fn(this.sync); return () => { this.fns.delete(fn); }; }
 }

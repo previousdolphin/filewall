@@ -69,7 +69,7 @@ function Connect({ kind, back, wrong, busy, send }: { kind: "bucket" | "server";
       {field("name", "What to call it here", { required: false, placeholder: "Optional" })}
       {wrong && <p className="wrong" role="alert">{wrong}</p>}
       <button type="submit" className="main" disabled={busy}>{busy ? "Connecting" : "Connect"}</button>
-      <p className="fine">{window.wallDesktop ? "The key is locked with this computer's keychain. The wall talks to your storage directly, with nobody in between." : "The key is locked in your own cloud and never comes to this browser. Files are read when they are shown, not copied."}</p>
+      <p className="fine">{window.wallDesktop ? "The key is locked with this computer's keychain. Without one, as on some Linux computers, it is only kept until you quit. The wall talks to your storage directly, with nobody in between." : "The key is locked in your own cloud and isn't kept in this browser. Your files stay where they are. Those up to 8 MB are read in the background for Find, and this browser keeps their words and pictures of their pages."}</p>
     </form>
   );
 }
@@ -83,7 +83,7 @@ function stateOf(p: Part): string {
   return `${count(p.count, "file")}${p.full ? ", and there are more than fit on a wall" : ""}${p.distant ? `, ${p.distant.toLocaleString()} of them still in the cloud` : ""}${all && done < all ? `, ${done.toLocaleString()} of ${all.toLocaleString()} read for Find` : ""}`;
 }
 /** Everything is meant to be on the wall, so it says what isn't. */
-const shutOut = (blind: string[]) => `${blind.length === 1 ? "One folder" : `${blind.length} folders`} couldn't be opened: ${blind.slice(0, 4).join(", ")}${blind.length > 4 ? ` and ${blind.length - 4} more` : ""}.`;
+const closed = (blind: string[]) => `${blind.length === 1 ? "One folder isn’t" : `${blind.length} folders aren’t`} open to you: ${blind.slice(0, 4).join(", ")}${blind.length > 4 ? ` and ${blind.length - 4} more` : ""}.`;
 
 export function StoragePanel({ wall }: { wall: Wall }) {
   const { desk } = wall.store, [adding, setAdding] = useState(false), [sure, setSure] = useState("");
@@ -99,7 +99,9 @@ export function StoragePanel({ wall }: { wall: Wall }) {
           <li key={p.id}>
             <button type="button" className="plain" title="Show it on the wall" onClick={() => { const r = wall.around((d) => (d.part ?? "") === p.id); if (r) wall.zoomTo(r); }}><b>{p.name}</b><small>{p.where}</small></button>
             <p className={`state ${p.state === "looking" ? "busy" : p.state === "away" || p.state === "shut" ? "offline" : "ok"}`}><i />{stateOf(p)}</p>
-            {!!p.blind?.length && <p className="fine">{shutOut(p.blind)}</p>}
+            {!!p.blind?.length && <p className="fine">{closed(p.blind)}</p>}
+            {p.shutOut && <p className="fine">You can look at this storage but not add anything to it, so the way it hangs is only remembered on this computer.{/Google ?Drive/i.test(p.where) ? " Google Drive lets contributors of a shared drive only read on a computer, even if they can add files in the browser." : ""}</p>}
+            {!!p.people?.length && <button type="button" className="link" onClick={() => { wall.panel = { kind: "people", part: p.id }; wall.bump(); }}>Others have arranged this. Is one of them you?</button>}
             {!!google.get(p.id) && <p className="fine">{count(google.get(p.id)!, "Google document")} in here {google.get(p.id) === 1 ? "is" : "are"} only a link, because Google keeps the text itself. To have the pages on the wall, open Google Drive in the browser, download the folder, and add what you get. Google turns everything into Word, Excel and PowerPoint files on the way.</p>}
             {desk?.drop && (sure === p.id
               ? <div className="row"><button type="button" onClick={() => { setSure(""); void desk.drop?.(p.id); }}>Take it off this wall</button><button type="button" onClick={() => setSure("")}>Keep it</button></div>

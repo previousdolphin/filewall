@@ -1,7 +1,7 @@
 // One wall over any number of storages. Each keeps its own memory and its own corner of the wall; you can
 // still arrange windows from all of them side by side, and no file ever leaves the storage it is in.
 import { Lattice } from "./lattice.ts";
-import { type Place, type PlaceEvent, strip, type Written } from "./place.ts";
+import { type Person, type Place, type PlaceEvent, strip, type Written } from "./place.ts";
 import type { S3At } from "./s3.ts";
 import type { Doc, Group, GroupPatch, MetaPatch, Place as Spot, Version } from "./types.ts";
 import type { DavAt } from "./webdav.ts";
@@ -10,7 +10,7 @@ export type PartKind = "folder" | "bucket" | "server" | "cloud";
 /** A bucket or a server that the cloud holds the key to, as far as the browser may know. */
 export interface Kept { id: string; kind: PartKind; name: string; where: string; s3?: Omit<S3At, "secret" | "id">; dav?: Omit<DavAt, "password" | "user"> }
 /** A storage as the wall shows it. */
-export interface Part { id: string; name: string; kind: PartKind; where: string; count: number; /** "shut" is a storage that belongs to this wall but couldn't be opened. */ state: "looking" | "ok" | "away" | "shut"; why?: string; found: number; /** How many documents have been read for Find, and how many can be. */ read: [number, number]; /** Folders in it that couldn't be opened. */ blind?: string[]; /** It holds more than fits on a wall. */ full?: boolean; /** Files that are listed, but still in someone's cloud. */ distant?: number }
+export interface Part { id: string; name: string; kind: PartKind; where: string; count: number; /** "shut" is a storage that belongs to this wall but couldn't be opened. */ state: "looking" | "ok" | "away" | "shut"; why?: string; found: number; /** How many documents have been read for Find, and how many can be. */ read: [number, number]; /** Folders in it that couldn't be opened. */ blind?: string[]; /** Others who have arranged it, until the person here has said whether one of them is theirs. */ people?: Person[]; /** Nothing can be written in it, so how it hangs is only remembered on this computer. */ shutOut?: boolean; /** It holds more than fits on a wall. */ full?: boolean; /** Files that are listed, but still in someone's cloud. */ distant?: number }
 export type HubEvent =
   | { type: "rows"; docs: Doc[]; groups: Group[] }
   | { type: "part"; part: Part }
@@ -23,6 +23,8 @@ export class Hub {
   held = new Map<string, Held>();
   /** Called when a storage has been given its corner. */
   placed: (id: string, at: { x: number; y: number }) => void = () => {};
+  /** Called when it turned out which storage one is. Until then it went by another id. */
+  settled: (was: string, id: string) => void = () => {};
   /** Called when something may be new in the drawer of a storage. */
   drawer: (id: string) => void = () => {};
   private emit: (e: HubEvent) => void;
@@ -31,7 +33,7 @@ export class Hub {
   get places(): Place[] { return [...this.held.values()].map((h) => h.place); }
   of(id: string): Place | undefined { for (const h of this.held.values()) if (h.place.docs.has(id)) return h.place; return undefined; }
   private need(id: string): Place { const p = this.of(id); if (!p) throw new Error("That document isn't on the wall any more."); return p; }
-  part(id: string): Part { const h = this.held.get(id)!; return { id, name: h.place.name, kind: h.kind, where: h.where, count: h.place.docs.size, state: h.state, ...(h.place.trouble ? { why: h.place.trouble } : {}), found: h.found, read: h.read, blind: h.place.blind.slice(0, 200), ...(h.place.full ? { full: true } : {}), distant: h.place.live().reduce((n, d) => n + (d.away ? 1 : 0), 0) }; }
+  part(id: string): Part { const h = this.held.get(id)!; return { id, name: h.place.name, kind: h.kind, where: h.where, count: h.place.docs.size, state: h.state, ...(h.place.trouble ? { why: h.place.trouble } : {}), found: h.found, read: h.read, blind: h.place.blind.slice(0, 200), ...(h.place.full ? { full: true } : {}), ...(h.place.others.length ? { people: h.place.others.slice(0, 50) } : {}), ...(h.place.shutOut ? { shutOut: true } : {}), distant: h.place.distant }; }
   parts(): Part[] { return [...this.held.keys()].map((id) => this.part(id)); }
   tell(id: string, to: Partial<Pick<Held, "state" | "read">> = {}): void { const h = this.held.get(id); if (h) { Object.assign(h, to); this.emit({ type: "part", part: this.part(id) }); } }
 
@@ -48,18 +50,23 @@ export class Hub {
   drop(id: string): Place | undefined { const h = this.held.get(id); h?.off(); this.held.delete(id); return h?.place; }
 
   private hear(h: Held, e: PlaceEvent): void {
-    const id = h.place.id;
+    const { id } = h.place;
+    if (e.type === "settled") {
+      if (e.was !== id) this.held = new Map([...this.held].map(([k, v]) => [k === e.was ? id : k, v]));
+      this.settled(e.was, id); this.tell(id); return;
+    }
     if (e.type === "rows") { if (h.at) this.emit({ type: "rows", docs: e.docs.map((d) => ({ ...d, part: id })), groups: e.groups.map((g) => this.out(h, g)) }); }
     else if (e.type === "looking") {
       h.found = e.found; h.state = e.done ? (h.place.away ? "away" : "ok") : "looking";
       if (e.done && !h.at && h.place.docs.size) { h.at = this.corner(h); this.placed(id, h.at); this.emit(this.all(h)); }
       this.tell(id);
     } else if (e.type === "drawer") this.drawer(id);
+    else if (e.type === "people") this.tell(id);
     else if (e.type === "vanished") this.emit({ ...e, part: id });
     else if (e.type === "notice") this.emit(e);
   }
   private out(h: Held, g: Group): Group { return { ...g, x: g.x + h.at!.x, y: g.y + h.at!.y, part: h.place.id }; }
-  private all(h: Held): HubEvent & { type: "rows" } { return { type: "rows", docs: h.place.live().map((d) => ({ ...strip(d), part: h.place.id })), groups: h.at ? [...h.place.groups.values()].map(({ cloudLt: _, ...g }) => this.out(h, g)) : [] }; }
+  private all(h: Held): HubEvent & { type: "rows" } { if (h.place.filling) return { type: "rows", docs: [], groups: [] }; return { type: "rows", docs: h.place.live().map((d) => ({ ...strip(d), part: h.place.id })), groups: h.at ? [...h.place.groups.values()].map(({ cloudLt: _, ...g }) => this.out(h, g)) : [] }; }
   rows(): { docs: Doc[]; groups: Group[] } { const all = [...this.held.values()].filter((h) => h.at).map((h) => this.all(h)); return { docs: all.flatMap((a) => a.docs), groups: all.flatMap((a) => a.groups) }; }
 
   /** Beside the others or under them, whichever keeps the wall closer to the shape of a screen. */

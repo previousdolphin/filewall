@@ -1,12 +1,13 @@
 // A WebDAV server: Nextcloud, ownCloud, a Synology or QNAP box, Koofr, Fastmail and many others.
-import { Changed, type Disk, DRAWER, type Entry, folderIs, type Note } from "./disk.ts";
-import { addressOf, ask, NetError, tag, tags, together } from "./net.ts";
+import { Changed, type Disk, DRAWER, type Entry, folderIs, inDrawer, type Note } from "./disk.ts";
+import { addressOf, ask, NetError, tag, tags, together, whole } from "./net.ts";
 import { baseOf, dirOf, isNoise, join } from "./paths.ts";
 import type { Send } from "./s3.ts";
 
 export interface DavAt { url: string; user: string; password: string }
 
 const WHAT = '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getetag/></d:prop></d:propfind>';
+const RIGHTS = '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:permissions/></d:prop></d:propfind>';
 const etag = (s: string | null | undefined) => (s ?? "").replace(/^W\/|"/g, "");
 const escape = (path: string) => path.split("/").map(encodeURIComponent).join("/");
 
@@ -41,6 +42,7 @@ export class DavDisk implements Disk {
     if (r.status === 404) return null;
     const xml = await r.text();
     if (r.status !== 207) throw new NetError(405, "there is no WebDAV at that address");
+    whole(xml, "multistatus");
     const out: { entry: Entry; folder: boolean }[] = [], base = decodeURI(this.root.pathname).normalize("NFC");
     for (const one of tags(xml, "response")) {
       const href = tag(one, "href") ?? "", where = decodeURIComponent(new URL(href, this.root).pathname).normalize("NFC"), name = where.startsWith(base) ? where.slice(base.length).replace(/\/$/, "") : where.replace(/\/$/, "").split("/").slice(-1)[0]!;
@@ -50,24 +52,31 @@ export class DavDisk implements Disk {
     return out;
   }
 
-  async walk(found: (files: Entry[]) => void, stop: () => boolean): Promise<{ blind: string[] }> {
-    const blind: string[] = [], queue = [""];
+  async walk(found: (files: Entry[]) => void, stop: () => boolean): Promise<{ blind: string[]; drawers: string[] }> {
+    const blind: string[] = [], drawers: string[] = [], queue = [""];
     await together(queue, 8, async (dir) => {
-      try { const r = await this.look(dir); if (!r) return; for (const d of r.dirs) if (dir.split("/").length < 60) queue.push(join(dir, d)); found(r.files); }
+      try { const r = await this.look(dir); if (!r) return; if (r.drawer) drawers.push(dir); for (const d of r.dirs) if (dir.split("/").length < 60) queue.push(join(dir, d)); found(r.files); }
       catch (e) { if (!dir || (e instanceof NetError && e.status === 401)) throw e; blind.push(dir); }
     }, stop);
-    return { blind };
+    return { blind, drawers };
   }
-  async look(dir: string): Promise<{ files: Entry[]; dirs: string[] } | null> {
+  async look(dir: string): Promise<{ files: Entry[]; dirs: string[]; drawer: boolean } | null> {
     const all = await this.list(dir, 1);
     if (!all) { if (!dir) throw new NetError(404, "there is nothing at that address"); return null; }
     const files: Entry[] = [], dirs: string[] = [];
+    let drawer = false;
     for (const { entry, folder } of all) {
       if (entry.path === dir || dirOf(entry.path) !== dir) continue;
       const name = baseOf(entry.path), is = folder ? folderIs(name) : null;
+      if (folder && name === DRAWER) drawer = true;
       if (is === "open") dirs.push(name); else if (is === "one") files.push({ ...entry, folder: true }); else if (!folder && !isNoise(name)) files.push(entry);
     }
-    return { files, dirs };
+    return { files, dirs, drawer };
+  }
+  /** Nextcloud and ownCloud say what somebody may do with a file: W is for writing into it. Other servers don't, and then the first try tells. */
+  async may(path: string): Promise<boolean> {
+    const r = await this.call("PROPFIND", path, { headers: { depth: "0", "content-type": "application/xml; charset=utf-8" }, body: RIGHTS, ok: [403, 404] }), can = r.status === 207 ? tag(await r.text(), "permissions") : null;
+    return !can || can.includes("W");
   }
   async stat(path: string): Promise<Entry | null> { const e = (await this.list(path, 0))?.[0]; return e ? { ...e.entry, path, ...(e.folder ? { folder: true } : {}) } : null; }
 
@@ -111,17 +120,18 @@ export class DavDisk implements Disk {
     }
     return (await this.stat(to))!;
   }
-  async trash(path: string): Promise<void> { await this.carry("MOVE", path, `${DRAWER}/trash/${Date.now()} ${baseOf(path)}`); }
+  async trash(path: string): Promise<void> { await this.carry("MOVE", path, inDrawer(dirOf(path), `trash/${Date.now()} ${baseOf(path)}`)); }
 
   notes = {
-    list: async (dir: string): Promise<Note[]> => ((await this.list(join(DRAWER, dir), 1)) ?? []).filter((e) => !e.folder).map((e) => ({ name: baseOf(e.entry.path), stamp: e.entry.stamp })),
-    read: async (name: string): Promise<Uint8Array | null> => { const r = await this.call("GET", join(DRAWER, name), { ok: [404] }); return r.status === 404 ? (await r.arrayBuffer(), null) : new Uint8Array(await r.arrayBuffer()); },
-    write: async (name: string, bytes: Uint8Array): Promise<void> => {
-      const path = join(DRAWER, name), r = await this.call("PUT", path, { body: bytes, ok: [404, 409] });
+    list: async (dir: string, at = ""): Promise<Note[]> => ((await this.list(inDrawer(at, dir), 1)) ?? []).filter((e) => !e.folder).map((e) => ({ name: baseOf(e.entry.path), stamp: e.entry.stamp, size: e.entry.size })),
+    read: async (name: string, at = ""): Promise<Uint8Array | null> => { const r = await this.call("GET", inDrawer(at, name), { ok: [404] }); return r.status === 404 ? (await r.arrayBuffer(), null) : new Uint8Array(await r.arrayBuffer()); },
+    write: async (name: string, bytes: Uint8Array, at = "", fresh = false): Promise<void> => {
+      if (fresh) { await this.write(inDrawer(at, name), bytes, null); return; }
+      const path = inDrawer(at, name), r = await this.call("PUT", path, { body: bytes, ok: [404, 409] });
       if (!r.ok) { await this.folders(path); await this.call("PUT", path, { body: bytes }); }
     },
-    remove: async (name: string): Promise<void> => { await this.call("DELETE", join(DRAWER, name), { ok: [404] }); },
-    copy: async (path: string, name: string): Promise<void> => { await this.carry("COPY", path, join(DRAWER, name)); },
+    remove: async (name: string, at = ""): Promise<void> => { await this.call("DELETE", inDrawer(at, name), { ok: [404] }); },
+    copy: async (path: string, name: string, at = ""): Promise<void> => { await this.carry("COPY", path, inDrawer(at, name)); },
   };
 }
 

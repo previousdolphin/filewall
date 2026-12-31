@@ -12,6 +12,7 @@ export default defineConfig({
     env: {
       FILES: bindings.r2({ name: "filewall-files" }),
       WALL_KEY: bindings.secret(),
+      LOCK_KEY: bindings.secret(),
     },
     exports: { Room: exports.durableObject({ storage: "sqlite" }) },
   },

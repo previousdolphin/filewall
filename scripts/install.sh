@@ -3,7 +3,7 @@
 #   curl -fsSL https://filewall.placeright.now/install.sh | sh
 set -eu
 
-version="0.2.1"
+version="0.3.0"
 from="${FILEWALL_FROM:-https://github.com/filewall-app/filewall/releases/download/v$version}"
 
 # Everything is one function, so that a download that breaks off in the middle does nothing at all.

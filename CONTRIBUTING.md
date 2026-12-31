@@ -5,7 +5,7 @@ You're welcome to use it, take it apart and change it. If you want your change i
 You need Node.js 24 for the tests. The app itself also builds with 22.18.
 
     npm install
-    npm run desktop      # the app, with a copy of a folder of yours
+    npm run desktop      # the app. Open a copy of a folder in it, not the original
     npm run check        # types
     npm test             # the quick tests, about a minute
 

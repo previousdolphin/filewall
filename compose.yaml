@@ -1,0 +1,22 @@
+# The web app and its server on a computer of your own:
+#   docker compose up -d --build       then open http://localhost:8080
+#   docker compose logs filewall       shows the key, the first time
+# With an address of your own that points to this computer, it gets its certificate by itself:
+#   DOMAIN=wall.example.com docker compose --profile https up -d --build
+services:
+  filewall:
+    build: .
+    restart: unless-stopped
+    ports: ["127.0.0.1:8080:8080"]
+    volumes: ["filewall:/data"]
+    # environment: { WALL_KEY: "a long text of your own, at least 20 letters" }
+  https:
+    image: caddy:2-alpine
+    profiles: [https]
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMAIN:-localhost} --to filewall:8080
+    ports: ["80:80", "443:443"]
+    volumes: ["caddy:/data"]
+volumes:
+  filewall:
+  caddy:

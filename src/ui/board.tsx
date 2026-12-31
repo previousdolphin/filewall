@@ -89,7 +89,7 @@ export function Board({ wall, bar }: { wall: Wall; bar: HTMLElement | null }) {
             <Win key={w.id} wall={wall} doc={doc} x={w.x} y={w.y} h={h} rows={w.rows} wide={w.wide} pages={wall.pagesOf(w.id)} first={wall.firstOf(w.id)} still={still} cut={wall.outlineOf(doc, w.wide * PAGE_W, h)} thing={k * PAGE_W > 620 && wall.opensNear(doc) ? "" : wall.thingOf(doc)} born={wall.burst?.grp === doc.grp ? `${Math.round(wall.burst.x - w.x - PAGE_W / 2)}px ${Math.round(wall.burst.y - w.y - h / 2)}px` : ""} look={still || wall.few && drawable(doc) ? "" : (wall.lookOf(w.id)?.look ?? "")}
               from={seen ? Math.max(0, Math.floor((area.y - w.y) / CELL_H)) : 0} to={seen ? Math.min(Math.ceil(w.rows / ROWS_PER_PAGE), Math.ceil((area.y + area.h - w.y) / CELL_H)) : 0}
               left={w.wide > 1 ? Math.max(0, Math.floor((area.x - w.x) / PAGE_W)) : 0} right={w.wide > 1 ? Math.min(w.wide, Math.ceil((area.x + area.w - w.x) / PAGE_W)) : 1}
-              fine={k * PAGE_W > 230} size={sizeFor(k * PAGE_W * devicePixelRatio)} close={wall.few || k >= 0.3} selected={wall.sel.has(w.id)} writing={wall.sheets.some((s) => s.id === w.id)} held={!!held?.includes(w.id)} renaming={wall.renaming === w.id}
+              fine={k * PAGE_W > 230} size={sizeFor(k * PAGE_W * devicePixelRatio)} close={wall.few || k >= 0.3} selected={wall.sel.has(w.id)} writing={wall.sheets.some((s) => s.id === w.id)} held={!!held?.includes(w.id)} renaming={wall.renaming === w.id} reading={wall.reading === w.id}
               q={hits && !find!.rough.has(w.id) ? find!.q : ""} lit={!!find && (hits ? find.rough.has(w.id) : find.names.has(w.id))} dim={find ? !find.lit(w.id) : !!wall.spot && !wall.spot.ids.has(w.id)} hot={find?.now?.id === w.id && find.now.page >= 0 ? find.now.page * 100_000 + find.now.n : -1} />
           );
         })}
@@ -175,11 +175,11 @@ interface WinProps {
   /** Which size of picture is sharp from here. */
   size: Size;
   /** Close enough for its buttons to be of any use. */
-  close: boolean; selected: boolean; writing: boolean; held: boolean; renaming: boolean; q: string; lit: boolean; dim: boolean; hot: number;
+  close: boolean; selected: boolean; writing: boolean; held: boolean; renaming: boolean; reading: boolean; q: string; lit: boolean; dim: boolean; hot: number;
 }
 
-const Win = memo(function Win({ wall, doc, x, y, h, rows, wide, pages, first, still, look, cut, thing, born, from, to, left, right, fine, size, close, selected, writing, held, renaming, q, lit, dim, hot }: WinProps) {
-  const cells = Math.ceil(rows / ROWS_PER_PAGE), folded = !doc.min && rows * wide < pages * ROWS_PER_PAGE, title = titleOf(doc.path), kind = kindOf(doc.path), pagesUp = kind !== "card" && kind !== "media" && !((kind === "image" || kind === "iwork") && still?.error) && (!!still || drawable(doc) || !!look);
+const Win = memo(function Win({ wall, doc, x, y, h, rows, wide, pages, first, still, look, cut, thing, born, from, to, left, right, fine, size, close, selected, writing, held, renaming, reading, q, lit, dim, hot }: WinProps) {
+  const cells = Math.ceil(rows / ROWS_PER_PAGE), folded = !doc.min && rows * wide < pages * ROWS_PER_PAGE, title = titleOf(doc.path), kind = kindOf(doc.path), pagesUp = !doc.shut && kind !== "card" && kind !== "media" && !((kind === "image" || kind === "iwork") && still?.error) && (!!still || drawable(doc) || !!look);
   const list = [];
   for (let i = from * wide; i < to * wide && !doc.min && pagesUp && !thing; i++) {
     const n = first + i, page = still?.pages[n];
@@ -188,12 +188,12 @@ const Win = memo(function Win({ wall, doc, x, y, h, rows, wide, pages, first, st
   }
   const inner = thing ? <ThingUp wall={wall} wants={wantsFor(thing, doc, look || (wall.lookOf(doc.id)?.look ?? ""), pages)} size={size} /> : <>{list}{!pagesUp && !doc.min && to > 0 && <Card wall={wall} doc={doc} look={isPicture(look) ? look : ""} close={close} />}</>;
   return (
-    <article className={`win${selected ? " on" : ""}${writing ? " writing" : ""}${held ? " held" : ""}${dim ? " dim" : ""}${lit ? " lit" : ""}${doc.min ? " min" : ""}${wide > 1 ? " spread" : ""}${thing ? " shaped thing" : ""}${born ? " unpacked" : ""}${cut ? ` shaped${kind === "image" ? " pic" : ""}` : ""}`} data-win={doc.id} style={{ translate: `${x}px ${y}px`, height: h, width: wide > 1 ? wide * PAGE_W : undefined, ...(cut ? { "--h": `${h}px` } : {}), ...(born ? { "--fx": born.split(" ")[0], "--fy": born.split(" ")[1] } : {}) } as React.CSSProperties} aria-label={title}>
+    <article className={`win${doc.shut ? " shut" : ""}${reading ? " read" : ""}${selected ? " on" : ""}${writing ? " writing" : ""}${held ? " held" : ""}${dim ? " dim" : ""}${lit ? " lit" : ""}${doc.min ? " min" : ""}${wide > 1 ? " spread" : ""}${thing ? " shaped thing" : ""}${born ? " unpacked" : ""}${cut ? ` shaped${kind === "image" ? " pic" : ""}` : ""}`} data-win={doc.id} style={{ translate: `${x}px ${y}px`, height: h, width: wide > 1 ? wide * PAGE_W : undefined, ...(cut ? { "--h": `${h}px` } : {}), ...(born ? { "--fx": born.split(" ")[0], "--fy": born.split(" ")[1] } : {}) } as React.CSSProperties} aria-label={title}>
       {cut ? <><div className="trim" style={{ clipPath: `path("${cut}")` }}><div className="fill" />{inner}</div><svg className="rim" aria-hidden="true"><path d={cut} /></svg></> : inner}
       <header className="strip" data-title>
-        {renaming ? <Rename was={title} done={(v) => (v === null ? ((wall.renaming = null), wall.bump()) : wall.rename(doc.id, v))} /> : <span className="title">{title}</span>}
+        {renaming ? <Rename was={title} done={(v) => (v === null ? ((wall.renaming = null), wall.bump()) : wall.rename(doc.id, v))} /> : <span className={`title${title ? "" : " none"}`}>{title || "You can’t open this one"}</span>}
         {close && <span className="kind">{extOf(doc.path)}</span>}
-        {close && <span className="tools" data-ui>
+        {close && !doc.shut && <span className="tools" data-ui>
           {folded && cells === 1 && pages > 1 && (
             <span className="pager">
               <button type="button" title="Previous page" disabled={!first} onClick={() => wall.turn(doc.id, -1)}><Icon name="left" /></button>
@@ -268,6 +268,7 @@ function Boxes({ wall, near, size }: { wall: Wall; near: Rect; size: Size }) {
 
 /** For files the wall can only name. */
 function Card({ wall, doc, look, close }: { wall: Wall; doc: Doc; look: string; close: boolean }) {
+  if (doc.shut) return <div className="card none"><span>It may not be shared with you, or it was moved or deleted. Whoever made this view may know.</span></div>;
   const n = doc.size, size = n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(n < 1e7 ? 1 : 0)} MB` : n >= 1000 ? `${Math.round(n / 1000)} KB` : n ? `${n} bytes` : "";
   const kind = kindOf(doc.path), big = kind !== "card" && kind !== "media" && !drawable(doc, true), online = onlineOf(doc.path);
   return <div className={`card${look ? " shown" : ""}`}>{look && <img src={look} alt="" draggable={false} />}<b>{online || extOf(doc.path) || "file"}</b><span>{online ? "Kept on the web. This file only says where." : [size, doc.at ? new Date(doc.at).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "", big && n ? "too big to show here" : doc.away ? "still in the cloud, click to fetch it" : ""].filter(Boolean).join(", ")}</span>{close && <button type="button" data-ui onClick={() => void wall.outside(doc.id)}>{opens(wall, doc)}</button>}</div>;
@@ -297,14 +298,14 @@ const Cell = memo(function Cell({ wall, doc, still, look, page, n, over, down, f
 function Marks({ leaf, page, q, hot, wall, fine }: { leaf: React.RefObject<HTMLDivElement | null>; page: Page; q: string; hot: number; wall: Wall; fine: boolean }) {
   const [spots, setSpots] = useState<{ x: number; y: number; w: number; h: number; n: number }[]>([]);
   useLayoutEffect(() => {
-    const el = leaf.current, re = wall.find?.re;
-    if (!el || !re) { setSpots([]); return; }
+    const el = leaf.current, query = wall.find?.query;
+    if (!el || !query) { setSpots([]); return; }
     const { text, at } = textOf(el), base = el.parentElement!.closest(".paper")!.getBoundingClientRect(), k = base.width / PAGE_W, out: typeof spots = [];
     const spot = (i: number) => { let lo = 0, hi = at.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (at[m]!.from <= i) lo = m; else hi = m - 1; } return at[lo]!; };
     let n = 0;
-    for (const m of text.matchAll(re)) {
-      const a = spot(m.index), b = spot(m.index + m[0].length - 1), range = document.createRange();
-      range.setStart(a.node, Math.min(a.node.length, m.index - a.from)); range.setEnd(b.node, Math.min(b.node.length, m.index + m[0].length - b.from));
+    for (const [from, to] of query.spans(text)) {
+      const a = spot(from), b = spot(to - 1), range = document.createRange();
+      range.setStart(a.node, Math.min(a.node.length, from - a.from)); range.setEnd(b.node, Math.min(b.node.length, to - b.from));
       let last: DOMRect | null = null;
       for (const r of range.getClientRects()) {
         if (!r.width || (last && Math.abs(r.top - last.top) < 1 && Math.abs(r.left - last.left) < 1)) continue;

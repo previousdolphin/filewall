@@ -21,7 +21,7 @@ export function planView(v: View, docs: Doc[], partOf: (d: Doc) => string, pages
   const yearly = (d: Doc) => new Date(d.at || 0);
   docs.forEach((d, i) => {
     const sort = kinds[i];
-    if ((v.only && sort !== v.only) || (v.pick && !v.pick.ids.has(d.id))) return;
+    if ((d.shut && v.by !== "folder") || (v.only && sort !== v.only) || (v.pick && !v.pick.ids.has(d.id))) return;
     let path: string;
     if (v.by === "folder") { const part = partOf(d); path = part ? `${part}/${d.path}` : d.path; }
     // Months stand inside their year. A kind with a great many files in it is divided by year as well.

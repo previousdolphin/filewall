@@ -11,10 +11,12 @@ import { bridge, meeting, nameOf } from "../desktop/bridge.ts";
 import { LocalDisk } from "../desktop/disk.ts";
 import { readWord } from "../shared/blood.ts";
 import { Gate } from "../shared/gate.ts";
+import { NOTHING } from "../shared/find.ts";
 import { Hub } from "../shared/hub.ts";
 import { Place } from "../shared/place.ts";
 import { Proposals } from "../shared/proposals.ts";
 import { setup, TOOLS } from "../shared/tools.ts";
+import { readView } from "../shared/views.ts";
 
 const built = path.join(import.meta.dirname, "../blood/built"), bytes = (s: string) => new TextEncoder().encode(s), sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let tmp = "", gate: WebAssembly.Module, word: WebAssembly.Module, n = 0;
@@ -31,7 +33,7 @@ async function open(allowed: Partial<Allowed>, asks: (what: string, data: unknow
   const place = await Place.open(new LocalDisk(dir), { device: "Studio", name: "Box", watch: false }), hub = new Hub(() => {}), did: string[] = [];
   const all = new Proposals(hub, { device: "Studio", deviceId: "studio", changed: () => {} }); hub.drawer = (id) => void all.look(id);
   hub.add(place, "folder", dir, { x: 0, y: 0 }); await place.scan();
-  const agents = new Agents({ data, hub: () => hub, proposals: () => all, find: (q) => place.live().filter((d) => FILES[d.path]?.includes(q)).map((d) => ({ id: d.id, n: 1 })), words: (id) => FILES[place.docs.get(id)?.path ?? ""], word: (b) => readWord(word, b), ask: async (what, _by, d) => asks(what, d), changed: () => {}, did: (_b, say) => { did.push(say); } }, { on: true, level: 0, folders: [], ...allowed });
+  const agents = new Agents({ data, hub: () => hub, proposals: () => all, find: (q) => { const ids = place.live().filter((d) => FILES[d.path]?.includes(q.replace(/^-/, ""))).map((d) => d.id); return [q.startsWith("-") ? { ...NOTHING, no: ids.join("\n") } : { ...NOTHING, best: ids.map((id) => ({ id, n: 1 })) }]; }, words: (id) => FILES[place.docs.get(id)?.path ?? ""], word: (b) => readWord(word, b), ask: async (what, _by, d) => asks(what, d), changed: () => {}, did: (_b, say) => { did.push(say); } }, { on: true, level: 0, folders: [], ...allowed });
   await agents.start();
   const input = new PassThrough(), output = new PassThrough(), over = bridge(data, path.join(built, "gate.wasm"), "1", input, output), waiting = new Map<number, (a: Answer) => void>(), notes: string[] = [];
   let text = "", id = 0;
@@ -49,6 +51,8 @@ test("looks around, and can't change anything until that is allowed", async () =
     assert.deepEqual((await w.send("tools/list", {})).result!.tools!.map((t) => t.name).sort(), TOOLS.filter((t) => t.level === 0).map((t) => t.name).sort());
     assert.equal((await w.use("overview")).json.documents, 5);
     assert.deepEqual((await w.use("search", { query: "salt" })).json.results.map((r: { path: string }) => r.path).sort(), ["Box/Letters/Bob.txt", "Box/Notes.md", "Box/Private/Diary.md"]);
+    const without = (await w.use("search", { query: "-salt" })).json.results.map((r: { path: string }) => r.path);
+    assert.ok(without.length > 0 && !without.some((p: string) => /Bob|Notes|Diary/.test(p)), String(without));
     assert.equal((await w.use("fetch", { id: w.id("Letters/Bob.txt") })).json.text, "Dear Bob\nsalt\n");
     assert.deepEqual((await w.use("list_folder", { folder: "Box" })).json.folders, ["Letters", "Private"]);
     assert.equal((await w.use("duplicates")).json.duplicates[0].documents.length, 2);
@@ -87,13 +91,16 @@ test("changes are asked for, written down, and can be taken back", async () => {
     assert.ok((await w.use("move_documents", { moves: [moves[0]!, `${copy} -> Box/Notes.md`] })).bad); assert.equal(await w.read("Letters/Ann.md"), "Dear Ann");
     const moved = (await w.use("move_documents", { moves })).json; assert.equal(moved.done, 2); assert.equal(await w.read("Mail/Ann 1.md"), "Dear Ann");
     await w.use("set_aside", { ids: [w.id("Notes.md")] }); assert.equal(await w.read("Set aside/Notes.md"), FILES["Notes.md"]);
+    const inside = (await w.use("set_aside", { ids: [w.id("Mail/Ann 1.md")] })).json; assert.equal(await w.read("Mail/Set aside/Ann 1.md"), "Dear Ann", "the same people can read it as before");
+    await w.agents.set({ folders: [`${w.place.id}/Private/`] }); assert.ok((await w.use("undo", { number: inside.change })).bad, "a change somewhere else can't be undone from here"); assert.doesNotMatch((await w.use("undo", {})).text, /Ann|Notes/); assert.equal(await w.read("Mail/Set aside/Ann 1.md"), "Dear Ann");
+    await w.agents.set({ folders: [] }); await w.use("undo", { number: inside.change }); assert.equal(await w.read("Mail/Ann 1.md"), "Dear Ann");
 
     await w.use("undo"); assert.equal(await w.read("Notes.md"), FILES["Notes.md"]);
     await w.use("undo", { number: moved.change }); assert.equal(await w.read("Letters/Ann.md"), "Dear Ann"); assert.equal(await w.read("Letters/Copy.md"), "Dear Ann");
     await w.use("undo", { number: did.json.change }); assert.equal(await w.read("Letters/Bob.txt"), FILES["Letters/Bob.txt"]);
     assert.ok((await w.use("undo", { number: did.json.change })).bad, "only once");
-    await w.use("undo", { number: made.change }); assert.equal(await w.read("Set aside/New.md"), "hello", "nothing is ever deleted");
-    assert.equal(w.agents.now().log.filter((e) => e.undone).length, 4);
+    await w.use("undo", { number: made.change }); assert.equal(await w.read("Letters/Set aside/New.md"), "hello", "nothing is ever deleted");
+    assert.equal(w.agents.now().log.filter((e) => e.undone).length, 5);
     await w.agents.saved(); const kept = JSON.parse(await fs.readFile(path.join(w.data, "agents.json"), "utf8")) as unknown[]; assert.equal(kept.length, w.agents.now().log.length);
   } finally { await w.close(); }
 });
@@ -107,6 +114,14 @@ test("undo leaves alone what someone wrote since", async () => {
   } finally { await w.close(); }
 });
 
+test("undo without a number never reaches past the newest change to an older one", async () => {
+  const w = await open({ level: 2 }, () => true);
+  try {
+    const aside = (await w.use("set_aside", { ids: [w.id("Notes.md")] })).json; await w.use("group", { ids: [w.id("Letters/Ann.md"), w.id("Letters/Bob.txt")], name: "Both" });
+    const no = await w.use("undo"); assert.ok(no.bad); assert.match(no.text, /give its number/); assert.equal(await w.read("Set aside/Notes.md"), FILES["Notes.md"]);
+    await w.use("undo", { number: aside.change }); assert.equal(await w.read("Notes.md"), FILES["Notes.md"]);
+  } finally { await w.close(); }
+});
 test("a look goes to the window, and what is wrong with it comes back", async () => {
   const w = await open({}, (what, d) => { assert.equal(what, "look"); return d === null ? { how: "like this" } : d === "bad" ? { ok: false, notes: ["That isn't a look."] } : { ok: true, notes: ["Text is hard to read."] }; });
   try {
@@ -137,3 +152,17 @@ test("the gate takes nonsense", () => {
 });
 
 test("names of agents", () => { assert.equal(nameOf({ name: "claude-ai" }), "Claude AI"); assert.equal(nameOf({ name: "x", title: "My <b>Agent</b>" }), "My bAgentb"); assert.equal(nameOf(undefined), ""); });
+
+test("saves a view as a file, adds to it, and stays in its folders", async () => {
+  const asked: { title: string; lines: string[] }[] = [], w = await open({ level: 1 }, (_what, d) => { asked.push(d as (typeof asked)[0]); return true; });
+  try {
+    const [ann, bob, notes] = [w.id("Letters/Ann.md"), w.id("Letters/Bob.txt"), w.id("Notes.md")], made = (await w.use("save_view", { path: "Box/Letters/Board pack", ids: [ann, notes], note: "Start here" })).json; assert.equal(made.documents, 2); assert.equal(made.path, "Box/Letters/Board pack.wall");
+    assert.match(asked[0]!.title, /save a view of 2 documents as Box\/Letters\/Board pack\.wall/); assert.deepEqual(asked[0]!.lines, ["Letters/Ann.md", "Notes.md"]);
+    const v = readView(await fs.readFile(path.join(w.dir, "Letters/Board pack.wall")))!; assert.deepEqual([...v.docs.keys()].sort(), [ann, notes].sort()); assert.equal(v.note, "Start here"); assert.equal(v.groups.size, 2);
+    const seen = (await w.use("fetch", { id: made.id })).json; assert.deepEqual(seen.documents.map((d: { path: string }) => d.path).sort(), ["Box/Letters/Ann.md", "Box/Notes.md"]); assert.equal(seen.closed, 0); assert.equal(seen.note, "Start here");
+    assert.equal((await w.use("save_view", { path: "Box/Letters/Board pack.wall", ids: [ann, bob] })).json.added, 1); assert.equal(await w.read("Letters/Ann.md"), "Dear Ann", "the documents are as they were");
+    await w.agents.set({ folders: [`${w.place.id}/Letters/`] }); assert.ok((await w.use("save_view", { path: "Box/New", ids: [ann] })).bad); assert.ok((await w.use("save_view", { path: "Box/Letters/New", ids: [ann, notes] })).bad);
+    const part = (await w.use("fetch", { id: made.id })).json; assert.equal(part.documents.length, 2); assert.equal(part.closed, 1); assert.doesNotMatch(JSON.stringify(part), /Notes/, "what lies outside is only counted");
+    await w.agents.set({ level: 0 }); assert.ok((await w.use("save_view", { path: "Box/Letters/New", ids: [ann] })).bad); assert.deepEqual((await fs.readdir(path.join(w.dir, "Letters"))).filter((f) => f.endsWith(".wall") && f !== ".wall"), ["Board pack.wall"]);
+  } finally { await w.close(); }
+});

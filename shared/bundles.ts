@@ -21,6 +21,8 @@ const MOST_BINDER = 30 * 1024 * 1024, MOST_ITEMS = 50_000, DEEPEST = 40;
 const isProject = (name: string) => /\.scriv$/i.test(name);
 /** The Scrivener project that a path is in, or is. */
 export function projectOf(path: string): string | null { const m = /^(.*?\.scriv)(?:\/|$)/i.exec(path); return m ? m[1]! : null; }
+/** The folder on the wall whose drawer has what is written about a document. Nothing is ever left inside a project. */
+export const homeOf = (path: string): string => dirOf(projectOf(path) ?? path);
 /** The outermost folder on the way that acts as one file. */
 const bundleOf = (dir: string): string | null => { const parts = dir.split("/"), i = parts.findIndex((p) => folderIs(p) === "one"); return i < 0 ? null : parts.slice(0, i + 1).join("/"); };
 
@@ -32,19 +34,23 @@ export class Bundles implements Disk {
   readonly pace: number;
   readonly look?: Disk["look"];
   readonly watch?: Disk["watch"];
+  readonly may?: Disk["may"];
+  readonly flat?: boolean;
   readonly notes: Disk["notes"];
   private projects = new Map<string, Promise<Project | null>>();
 
   constructor(inner: Disk) {
     this.inner = inner; this.pace = inner.pace;
-    this.notes = { ...inner.notes, list: (d: string): Promise<Note[]> => inner.notes.list(d), copy: async (path, name) => inner.notes.copy(projectOf(path) ? await this.fileOf(path) : path, name) };
+    this.notes = { ...inner.notes, list: (d: string, at?: string): Promise<Note[]> => inner.notes.list(d, at), copy: async (path, name, at) => inner.notes.copy(projectOf(path) ? await this.fileOf(path) : path, name, at) };
+    this.flat = inner.flat;
+    if (inner.may) this.may = async (path) => !projectOf(path) && inner.may!(path);
     if (inner.look) this.look = (dir) => this.lookIn(dir);
     if (inner.watch) this.watch = (changed) => inner.watch!((dirs) => { if (!dirs) { this.projects.clear(); changed(null); } else changed([...new Set(dirs.flatMap((d) => this.mind(d)))]); });
   }
 
   // ── Looking ───────────────────────────────────────────────────────────────
 
-  async walk(found: (files: Entry[]) => void, stop: () => boolean): Promise<{ blind: string[] }> {
+  async walk(found: (files: Entry[]) => void, stop: () => boolean): Promise<{ blind: string[]; drawers: string[] }> {
     const kept: Entry[] = [], blind: string[] = [];
     this.projects.clear();
     const r = await this.inner.walk((files) => { const now: Entry[] = []; for (const e of files) (e.folder && this.opens(e.path) ? kept : now).push(e); if (now.length) found(now); }, stop);
@@ -56,11 +62,11 @@ export class Bundles implements Disk {
         if (p) found([...p.dirs.values()].flatMap((d) => d.files)); else found([e]);
       } catch { blind.push(e.path); }
     }
-    return { blind: [...r.blind, ...blind] };
+    return { blind: [...r.blind, ...blind], drawers: r.drawers };
   }
   private opens(path: string): boolean { return isProject(path) || extOf(path) in INSIDE; }
 
-  private async lookIn(dir: string): Promise<{ files: Entry[]; dirs: string[] } | null> {
+  private async lookIn(dir: string): Promise<{ files: Entry[]; dirs: string[]; drawer?: boolean } | null> {
     const at = projectOf(dir);
     if (at) return (await this.project(at))?.dirs.get(dir) ?? null;
     const r = await this.inner.look!(dir);
@@ -71,7 +77,7 @@ export class Bundles implements Disk {
       else if (!isProject(e.path)) files.push(await this.summed(e));
       else if (await this.project(e.path)) dirs.push(baseOf(e.path)); else files.push(e);
     }
-    return { files, dirs };
+    return { files, dirs, drawer: r.drawer };
   }
   /** Something changed in this folder. Which folders on the wall is that? */
   private mind(dir: string): string[] {

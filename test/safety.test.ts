@@ -19,9 +19,9 @@ import type { Desk } from "../src/stores/writing.ts";
 const ROOT = pathToFileURL(path.resolve(process.env.WALL_ROOT ?? path.join(import.meta.dirname, "..")) + path.sep);
 const from = <T>(file: string): Promise<T> => import(new URL(file, ROOT).href) as Promise<T>;
 /** The cloud's own code is written against other types than the app's, so what is used of it is said here. */
-interface Room { changes(since: number): Changes; commit(c: { id: string; base: number; hash: string; size: number; by: string; meta: Omit<Meta, "id"> | null }): { ok: boolean; doc: Doc }; meta(docs: Meta[], groups: Group[]): number; remove(id: string, base: number, by: string): { ok: boolean; doc: Doc } | null; versions(id: string): Version[]; setName(name: string): void; unread(): string[] }
-interface M { disk: typeof import("../desktop/disk.ts"); place: typeof import("../shared/place.ts"); keep: typeof import("../desktop/keep.ts"); hub: typeof import("../shared/hub.ts"); handoff: typeof import("../desktop/handoff.ts"); sync: typeof import("../desktop/sync.ts"); room: { Room: new (ctx: object, env: object) => Room }; picked: typeof import("../src/stores/picked.ts"); web: typeof import("../src/stores/web.ts"); writing: typeof import("../src/stores/writing.ts"); drafts: typeof import("../src/stores/drafts.ts"); leave: typeof import("../desktop/leave.ts"); versions: typeof import("../shared/versions.ts"); shared: typeof import("../shared/disk.ts"); lattice: typeof import("../shared/lattice.ts") }
-const FILES: Record<keyof M, string> = { disk: "desktop/disk.ts", place: "shared/place.ts", keep: "desktop/keep.ts", hub: "shared/hub.ts", handoff: "desktop/handoff.ts", sync: "desktop/sync.ts", room: "cloud/room.ts", picked: "src/stores/picked.ts", web: "src/stores/web.ts", writing: "src/stores/writing.ts", drafts: "src/stores/drafts.ts", leave: "desktop/leave.ts", versions: "shared/versions.ts", shared: "shared/disk.ts", lattice: "shared/lattice.ts" };
+interface Room { changes(since: number, most?: number, epoch?: string): Changes; commit(c: { id: string; base: number; hash: string; size: number; by: string; at?: number | undefined; meta: Omit<Meta, "id"> | null }): { ok: boolean; doc: Doc | null }; claim(hash: string): boolean; meta(docs: Meta[], groups: Group[]): number; remove(id: string, base: number, by: string): { ok: boolean; doc: Doc } | null; versions(id: string): Version[]; setName(name: string): void; unread(): string[] }
+interface M { disk: typeof import("../desktop/disk.ts"); place: typeof import("../shared/place.ts"); keep: typeof import("../desktop/keep.ts"); hub: typeof import("../shared/hub.ts"); handoff: typeof import("../desktop/handoff.ts"); own: typeof import("../desktop/own.ts"); sync: typeof import("../desktop/sync.ts"); room: { Room: new (sql: object, tell: (text: string) => void) => Room }; picked: typeof import("../src/stores/picked.ts"); web: typeof import("../src/stores/web.ts"); writing: typeof import("../src/stores/writing.ts"); drafts: typeof import("../src/stores/drafts.ts"); leave: typeof import("../desktop/leave.ts"); versions: typeof import("../shared/versions.ts"); shared: typeof import("../shared/disk.ts"); lattice: typeof import("../shared/lattice.ts") }
+const FILES: Record<keyof M, string> = { disk: "desktop/disk.ts", place: "shared/place.ts", keep: "desktop/keep.ts", hub: "shared/hub.ts", handoff: "desktop/handoff.ts", own: "desktop/own.ts", sync: "desktop/sync.ts", room: "cloud/room.ts", picked: "src/stores/picked.ts", web: "src/stores/web.ts", writing: "src/stores/writing.ts", drafts: "src/stores/drafts.ts", leave: "desktop/leave.ts", versions: "shared/versions.ts", shared: "shared/disk.ts", lattice: "shared/lattice.ts" };
 const get = <K extends keyof M>(k: K): Promise<M[K]> => from<M[K]>(FILES[k]);
 
 const bytes = (s: string) => new TextEncoder().encode(s), str = (b: Uint8Array) => new TextDecoder().decode(b), sleep = (ms: number) => new Promise((r) => setTimeout(r, ms)), mac = process.platform === "darwin", skip = process.platform === "win32" && "needs links and permissions as on a Mac or Linux";
@@ -48,36 +48,37 @@ after(async () => {
 // ── A cloud of our own ──────────────────────────────────────────────────────
 
 const servers: Server[] = [], WALL = "wallwallwall1234";
-interface Cloud { url: string; room: Room; files: Map<string, Uint8Array>; /** As if a phone had made it. */ add(p: string, t: string, m?: Partial<Meta>): Promise<Doc>; edit(id: string, t: string): Promise<Doc>; doc(id: string): Doc | undefined; docs(): Doc[]; most: number; /** What a phone sends when it moves something. */ move(id: string, to: Partial<Meta>): void }
+interface Cloud { url: string; room: Room; files: Map<string, Uint8Array>; /** As if a phone had made it. */ add(p: string, t: string, m?: Partial<Meta>): Promise<Doc>; edit(id: string, t: string): Promise<Doc>; doc(id: string): Doc | undefined; docs(): Doc[]; most: number; /** How many documents it tells about at once, if that is fewer than it is asked for. */ page: number; asked: number; /** How many documents and groups came with each move. */ lots: [number, number][]; /** So many times it asks to come back with an upload. */ busy: number; /** What a phone sends when it moves something. */ move(id: string, to: Partial<Meta>): void }
 async function room(sqlite = new DatabaseSync(":memory:")): Promise<Room> {
   const { Room } = await get("room");
-  (globalThis as Record<string, unknown>).WebSocketRequestResponsePair ??= class {};
-  const exec = (q: string, ...given: (string | number | null)[]) => { if (/CREATE TABLE/.test(q)) { sqlite.exec(q); return null; } const all = sqlite.prepare(q).all(...given); return { toArray: () => all, one: () => all[0] }; };
-  return new Room({ storage: { sql: { exec } }, setWebSocketAutoResponse() {}, getWebSockets: () => [] }, {});
+  const exec = (q: string, ...given: (string | number | null)[]) => { if (/CREATE TABLE/.test(q)) { sqlite.exec(q); return { toArray: () => [] }; } const all = sqlite.prepare(q).all(...given); return { toArray: () => all, [Symbol.iterator]: () => all[Symbol.iterator]() }; };
+  return new Room({ exec }, () => {});
 }
 const HERE = { grp: "phonegroup", col: "a0", ord: "a0", rows: 4, fit: false, min: false };
 async function cloud(): Promise<Cloud> {
-  const r = await room(), { sha256 } = await get("shared"), files = new Map<string, Uint8Array>();
-  const commit = async (id: string, b: Uint8Array, by: string, meta: Omit<Meta, "id"> | null) => { const hash = await sha256(b); files.set(hash, b); const now = c.doc(id); return r.commit({ id, base: now?.rev ?? 0, hash, size: b.length, by, meta }).doc; };
+  let r = await room(); const { sha256 } = await get("shared"), files = new Map<string, Uint8Array>();
+  const commit = async (id: string, b: Uint8Array, by: string, meta: Omit<Meta, "id"> | null) => { const hash = await sha256(b); files.set(hash, b); const now = c.doc(id); return r.commit({ id, base: now?.rev ?? 0, hash, size: b.length, by, meta }).doc!; };
   const c: Cloud = {
-    url: "", room: r, files, most: Infinity, docs: () => r.changes(0).docs, doc: (id) => r.changes(0).docs.find((d) => d.id === id),
+    url: "", get room() { return r; }, set room(q) { r = q; }, files, lots: [], busy: 0, most: Infinity, page: Infinity, asked: 0, docs: () => r.changes(0).docs, doc: (id) => r.changes(0).docs.find((d) => d.id === id),
     add: (p, t, m = {}) => commit(m.id ?? `phonedoc${++n}`, bytes(t), "Phone", { path: p, ...HERE, lt: Date.now(), ...m }), edit: (id, t) => commit(id, bytes(t), "Phone", null),
     move: (id, to) => { const { path: p, grp, col, ord, rows, fit, min, lt } = c.doc(id)!; r.meta([{ id, path: p, grp, col, ord, rows, fit, min, lt: Math.max(Date.now(), lt + 1), ...to }], []); },
   };
   const server = createServer((q, a) => void (async () => {
-    const u = new URL(q.url!, "http://x"), [, , , , what = "", id = ""] = u.pathname.split("/"), body: Buffer[] = [];
+    const u = new URL(q.url!, "http://x"), [, , , , what = "", id = "", more = ""] = u.pathname.split("/"), body: Buffer[] = [];
     for await (const b of q) body.push(b as Buffer);
     const all = Buffer.concat(body), json = (v: unknown, status = 200) => { a.writeHead(status, { "content-type": "application/json" }); a.end(JSON.stringify(v)); }, by = decodeURIComponent(String(q.headers["x-wall-by"] ?? "")), base = Number(u.searchParams.get("base"));
     if (!what) { r.setName((JSON.parse(all.toString()) as { name: string }).name); json({}); }
-    else if (what === "changes") json(r.changes(Number(u.searchParams.get("since"))));
-    else if (what === "meta") { const m = JSON.parse(all.toString()) as { docs: Meta[]; groups: Group[] }; json({ seq: r.meta(m.docs, m.groups) }); }
+    else if (what === "changes") { c.asked++; json(r.changes(Number(u.searchParams.get("since")), Math.min(c.page, Number(u.searchParams.get("most"))), u.searchParams.get("epoch") ?? "")); }
+    else if (what === "meta") { const m = JSON.parse(all.toString()) as { docs: Meta[]; groups: Group[] }; c.lots.push([m.docs.length, m.groups.length]); json({ seq: r.meta(m.docs, m.groups) }); }
     else if (what === "skims") { if (q.method === "GET") json(r.unread()); else json({}); }
     else if (what === "files") { const f = files.get(id); if (f) a.end(f); else json({ error: "There is no such file." }, 404); }
     else if (what === "docs" && q.method === "DELETE") { const d = r.remove(id, base, by); if (d) json(d.doc, d.ok ? 200 : 409); else json({ error: "There is no such document." }, 404); }
+    else if (what === "docs" && more === "versions") json(r.versions(id));
     else if (what === "docs" && q.method === "PUT") {
+      if (c.busy > 0) { c.busy--; json({ error: "It is tried again in a moment." }, 425); return; }
       if (all.length > c.most) { json({ error: "That file is too large." }, 413); return; }
       const hash = u.searchParams.get("hash")!, m = q.headers["x-wall-meta"]; files.set(hash, new Uint8Array(all));
-      const d = r.commit({ id, base, hash, size: all.length, by, meta: m ? (JSON.parse(decodeURIComponent(String(m))) as Omit<Meta, "id">) : null }); json(d.doc, d.ok ? 200 : 409);
+      const d = r.commit({ id, base, hash, size: all.length, by, at: u.searchParams.has("at") ? Number(u.searchParams.get("at")) : undefined, meta: m ? (JSON.parse(decodeURIComponent(String(m))) as Omit<Meta, "id">) : null }); if (d.doc) json(d.doc, d.ok ? 200 : 409); else json({ error: "The cloud doesn't know this document any more." }, 410);
     } else json({ error: "Not found." }, 404);
   })().catch((e) => { a.writeHead(500); a.end(String(e)); }));
   await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok)); servers.push(server);
@@ -257,6 +258,42 @@ test("10. a change made where the clock is slow still counts", async () => {
   c.move(id, { rows: 6, lt: Date.now() + 240_000 }); await s.go(); assert.equal(p.docs.get(id)!.rows, 6);
   await p.patch([{ id, path: "Renamed.txt" }], []); await s.go(); assert.equal(c.doc(id)!.path, "Renamed.txt"); await s.go(); assert.deepEqual(names(p), ["Renamed.txt"]); await stop();
 });
+test("a new name and a move that cross each other both count", async () => {
+  const c = await cloud(), dir = await folder("cross"); await put(dir, { "One.txt": "1" }); const { p, s, stop } = await synced(c, dir), { id } = row(p, "One.txt"), both = () => [p.docs.get(id)!.path, p.docs.get(id)!.rows, c.doc(id)!.path, c.doc(id)!.rows], now = Date.now();
+  // Renamed on the phone, and moved here a little later, before that was heard.
+  c.move(id, { path: "Phone.txt", was: "One.txt", lt: now - 5000 }); await p.patch([{ id, rows: 7 }], []); await s.go(); await s.go(); assert.deepEqual(both(), ["Phone.txt", 7, "Phone.txt", 7]); assert.ok(await there(dir, "Phone.txt"));
+  // Renamed here, and moved on the phone a little later.
+  await p.patch([{ id, path: "Here.txt" }], []); c.move(id, { rows: 3, lt: now + 60_000, was: "Phone.txt" }); await s.go(); await s.go(); assert.deepEqual(both(), ["Here.txt", 3, "Here.txt", 3]);
+  // Two new names: the later one.
+  await p.patch([{ id, path: "Mine.txt" }], []); c.move(id, { path: "Theirs.txt", was: "Here.txt", lt: now + 120_000 }); await s.go(); await s.go(); assert.deepEqual(both(), ["Theirs.txt", 3, "Theirs.txt", 3]);
+  // A new name that reaches the cloud after a move that was made later.
+  c.room.meta([{ ...HERE, id, path: "Late.txt", was: "Theirs.txt", lt: 5, rows: 20 }], []); await s.go(); assert.deepEqual(both(), ["Late.txt", 3, "Late.txt", 3]);
+  // Back to the old name, before the cloud has said anything about the new one.
+  await p.patch([{ id, path: "New.txt" }], []); await p.patch([{ id, path: "Late.txt", rows: 6 }], []); await s.go(); await s.go(); assert.deepEqual(both(), ["Late.txt", 6, "Late.txt", 6]);
+  // An older app says nothing about the name it knew. Then the later one counts, as it always did.
+  c.move(id, { path: "Old app.txt", lt: now + 200_000 }); await s.go(); assert.deepEqual(both(), ["Old app.txt", 6, "Old app.txt", 6]);
+  await stop();
+});
+test("in the web app too, a new name and a move that cross each other both count", async () => {
+  const c = await cloud(), { id } = await c.add("One.txt", "1"), now = Date.now();
+  await browser(c, async (store, has) => {
+    const both = () => JSON.stringify([has(id)!.path, has(id)!.rows, c.doc(id)!.path, c.doc(id)!.rows]), hear = () => (store as unknown as { pull(): Promise<void> }).pull();
+    await store.patch([{ id, rows: 7 }], []); c.move(id, { path: "Phone.txt", was: "One.txt", lt: now + 1 }); await hear(); await until("both", () => both() === '["Phone.txt",7,"Phone.txt",7]', 3000);
+    await store.patch([{ id, path: "Here.txt" }], []); c.move(id, { rows: 3, was: "Phone.txt", lt: Date.now() + 60_000 }); await hear(); await until("both again", () => both() === '["Here.txt",3,"Here.txt",3]', 3000);
+    // Without having heard of it, so that only the cloud can put the two together.
+    await store.patch([{ id, rows: 9 }], []); c.room.meta([{ ...HERE, id, path: "Unheard.txt", was: "Here.txt", lt: 5 }], []); await until("the cloud", () => c.doc(id)!.rows === 9, 3000); await hear(); assert.equal(both(), '["Unheard.txt",9,"Unheard.txt",9]');
+  });
+});
+test("a wall comes down from the cloud in portions, each with the groups it needs", async () => {
+  const c = await cloud(); for (let i = 0; i < 40; i++) await c.add(`F${i % 5}/${i}.txt`, `t${i}`, { grp: `group${i % 5}` });
+  c.room.meta([], [0, 1, 2, 3, 4].map((i) => ({ id: `group${i}`, name: `F${i}`, x: i * 100, y: 7, lt: 9, gone: false }))); // after the documents, so they come last
+  const groups = new Set<string>(), docs: string[] = [];
+  for (let since = 0, more = true; more;) { const r = c.room.changes(since, 7); for (const g of r.groups) groups.add(g.id); for (const d of r.docs) { docs.push(d.id); assert.ok(groups.has(d.grp), "its group came with it"); } assert.ok(r.seq > since || !r.more); since = r.seq; more = !!r.more; }
+  assert.equal(new Set(docs).size, 40); assert.equal(docs.length, 40); assert.equal("more" in c.room.changes(0), false, "an older app gets everything at once");
+  c.page = 7; const dir = await folder("portions"), { p, s, stop } = await synced(c, dir); assert.equal(p.live().length, 40); assert.deepEqual([...p.groups.values()].filter((g) => /^group/.test(g.id)).map((g) => g.x).sort((a, b) => a - b), [0, 100, 200, 300, 400]); assert.ok(c.asked >= 6);
+  const was = c.asked; await s.go(); assert.equal(c.asked, was + 1); await stop();
+  await browser(c, async (_store, has) => { assert.equal(docs.every((id) => has(id)), true); });
+});
 test("11. what other programs do is synced without waiting", async () => {
   const c = await cloud(), dir = await folder("soon"); await put(dir, { "One.txt": "1" }); const { stop } = await synced(c, dir, { watch: true }); await sleep(300);
   await put(dir, { "Photo.txt": "from the camera" }); await until("the photo to go up", () => c.docs().some((d) => d.path === "Photo.txt"), 6000); await stop();
@@ -302,7 +339,7 @@ test("15. a file that was edited here a moment ago survives being deleted elsewh
 /** The web app, as far as it is needed without a window. */
 async function browser(c: Cloud, job: (store: InstanceType<M["web"]["WebStore"]>, has: (id: string) => Doc | undefined) => Promise<void>): Promise<void> {
   const g = globalThis as Record<string, unknown>, was = globalThis.fetch, had = ["addEventListener", "document", "location", "WebSocket", "window", "setInterval", "Worker"].map((k) => [k, Object.getOwnPropertyDescriptor(g, k)] as const), set = (k: string, value: unknown) => Object.defineProperty(g, k, { configurable: true, writable: true, value });
-  set("addEventListener", () => {}); set("document", { addEventListener() {} }); set("location", { host: "x", origin: c.url }); set("window", g); set("WebSocket", class { readyState = 0; }); set("setInterval", () => 0); set("Worker", class { postMessage() {} terminate() {} }); globalThis.fetch = (u, o) => was(typeof u === "string" && u.startsWith("/") ? c.url + u : u, o);
+  set("addEventListener", () => {}); set("document", { addEventListener() {} }); set("location", { host: "x", origin: c.url }); set("window", g); set("WebSocket", class { readyState = 0; }); set("setInterval", () => 0); set("Worker", class { onmessage?: (e: object) => void; postMessage({ n }: { n: number }) { this.onmessage?.({ data: { n, skim: null } }); } terminate() {} }); globalThis.fetch = (u, o) => was(typeof u === "string" && u.startsWith("/") ? c.url + u : u, o);
   try { const { WebStore } = await get("web"), store = new WebStore(WALL); await store.load(); await job(store, (id) => (store as unknown as { docs: Map<string, Doc> }).docs.get(id)); await sleep(300); }
   finally { globalThis.fetch = was; for (const [k, o] of had) if (o) Object.defineProperty(g, k, o); else delete g[k]; }
 }
@@ -311,9 +348,26 @@ test("15. what is deleted from a wall in the cloud can be put back", async () =>
   c.room.meta([], [{ id: d.grp, name: "Notes", x: 0, y: 0, lt: 1, gone: false }]);
   await browser(c, async (store) => { await store.remove([d.id]); assert.equal(live().length, 0); await store.putBack([{ ...d }]); const [back] = live(); assert.deepEqual([back!.path, back!.hash, back!.grp], ["Notes/One.txt", d.hash, d.grp]); });
 });
+test("the web app sends the date a file has, and the time of an edit is when it was made", async () => {
+  const c = await cloud(), old = Date.UTC(2019, 4, 6), { id, hash } = await c.add("Two.txt", "2");
+  await browser(c, async (store, has) => {
+    const made = await store.create("Old.txt", bytes("from 2019"), null, undefined, old); assert.equal(c.doc(made.id)!.at, old); assert.equal(has(made.id)!.at, old); const now = await store.create("New.txt", bytes("x"), null); assert.ok(Math.abs(c.doc(now.id)!.at - Date.now()) < 5000);
+    await store.remove([made.id]); await store.putBack([{ ...made }]); assert.equal(c.docs().find((d) => !d.gone && d.path === "Old.txt")!.at, old, "putting it back doesn't make it new");
+    // The line was down for a moment.
+    c.busy = 1; const t = Date.now(); await store.write(id, bytes("2 and more"), hash); assert.ok(Date.now() - t > 1000); assert.ok(c.doc(id)!.at - t < 500, "when it was written, not when it got through");
+  });
+});
 test("9 and 10. in the browser too, a folder keeps its name and a slow clock loses nothing", async () => {
   const c = await cloud(), { id } = await c.add("Who?/Two.txt", "2", { lt: Date.now() + 200_000 });
   await browser(c, async (store) => { await store.patch([{ id, path: "Who?/Three.txt" }], []); await until("the new name", () => c.doc(id)!.path === "Who?/Three.txt", 3000); });
+});
+
+test("a new file never takes the place of a deleted one because the disk gave it the same number", async () => {
+  // Many Linux systems do. Here every file gets the same one.
+  const { LocalDisk } = await get("disk"), { Place } = await get("place"), dir = await folder("numbers"), disk = new LocalDisk(dir), walk = disk.walk.bind(disk); disk.walk = (found, stop) => walk((files) => found(files.map((e) => ({ ...e, key: "1311" }))), stop);
+  await put(dir, { "Contracts/Lease.txt": "the lease" }); const p = await Place.open(disk, { device: "Mac", name: "W", watch: false }); opened.push(p); await p.scan(); const { id } = row(p, "Contracts/Lease.txt");
+  await fs.rm(path.join(dir, "Contracts/Lease.txt")); await put(dir, { "Downloads/holiday.jpg": "a beach, and much larger" }); await p.scan(); assert.notEqual(row(p, "Downloads/holiday.jpg").id, id);
+  const { LocalDisk: Real } = await get("disk"); assert.match((await new Real(dir).stat("Downloads/holiday.jpg"))!.key!, /^\d+-\d+$/, "the moment it was made is a part of what it is known by");
 });
 
 // ── Shapes ──────────────────────────────────────────────────────────────────
@@ -390,3 +444,114 @@ test("S8. links that leave the folder aren't followed, and it says which", { ski
   // What a link had brought in until version 0.2.1 isn't taken for deleted.
   p.add({ ...row(p, "One.txt"), id: "document1", path: "else/x.txt" }); await p.scan(); await sleep(4300); await p.scan(); assert.ok(names(p).includes("else/x.txt"));
 });
+
+// ── A cloud that forgot ─────────────────────────────────────────────────────
+
+test("a cloud that comes back empty gets everything again, instead of being taken for in step", async () => {
+  const c = await cloud(), dir = await folder("emptied"); await put(dir, { "One.txt": "1", "Two.txt": "2", "Sub/Three.txt": "3" });
+  const { p, s, said, stop } = await synced(c, dir); assert.equal(c.docs().length, 3); await c.edit(row(p, "One.txt").id, "1 from a phone"); await s.go(); assert.equal(await text(dir, "One.txt"), "1 from a phone");
+  c.room = await room(); c.files.clear(); await s.go(); assert.equal(s.status.state, "ok", s.status.error); assert.deepEqual(c.docs().filter((d) => !d.gone).map((d) => d.path).sort(), ["One.txt", "Sub/Three.txt", "Two.txt"]); assert.equal(c.files.size, 3); assert.equal(c.room.changes(0).name, "W");
+  assert.deepEqual(names(p), ["One.txt", "Sub/Three.txt", "Two.txt"]); assert.match(said.join(" "), /emptied or put back/);
+  const { id } = row(p, "Two.txt"); await p.write(id, bytes("2, and more"), (await p.read(id)).stamp); await s.go(); assert.equal(c.doc(id)!.size, 11); assert.equal(said.length, 1, "it is said once"); await stop();
+});
+test("a cloud that was put back from a backup catches up, and what was written since then isn't doubled", async () => {
+  const c = await cloud(), db = new DatabaseSync(":memory:"), a = await folder("back-a"), b = await folder("back-b"); c.room = await room(db); await put(a, { "One.txt": "first", "Two.txt": "2", "Outside.txt": "o" });
+  const A = await synced(c, a), B = await synced(c, b), { id } = row(A.p, "One.txt"); assert.deepEqual(names(B.p), ["One.txt", "Outside.txt", "Two.txt"]);
+  const backup = path.join(await folder("backup"), "wall.db"); db.prepare("VACUUM INTO ?").run(backup);
+  // After the backup: one is edited in the app and one outside of it, and one is new.
+  await A.p.write(id, bytes("first, and second"), (await A.p.read(id)).stamp); await put(a, { "Outside.txt": "written by another program", "New.txt": "n" }); await A.p.scan(); await A.s.go(); await B.s.go(); assert.equal(await text(b, "One.txt"), "first, and second");
+  c.room = await room(new DatabaseSync(backup));
+  await A.s.go(); await B.s.go(); await A.s.go(); await B.s.go(); assert.deepEqual([A.s.status.state, B.s.status.state], ["ok", "ok"]);
+  assert.equal(await text(a, "One.txt"), "first, and second"); assert.equal(await text(b, "One.txt"), "first, and second"); assert.deepEqual(names(A.p), names(B.p)); assert.ok(names(A.p).includes("New.txt")); assert.equal(names(A.p).filter((q) => q.startsWith("One")).length, 1, "its earlier version is no other document");
+  // What another program wrote over left no earlier version here, so both are kept.
+  const both = await Promise.all(names(A.p).filter((q) => q.startsWith("Outside")).map((q) => text(a, q))); assert.ok(both.includes("written by another program"), both.join()); await A.stop(); await B.stop();
+});
+test("if one device writes on past the old count before the other one comes back, both still end up the same", async () => {
+  for (const how of ["emptied", "older"]) {
+    const c = await cloud(), db = new DatabaseSync(":memory:"), a = await folder(`past-a-${how}`), b = await folder(`past-b-${how}`); c.room = await room(db); await put(a, Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`n${i}.md`, `note ${i}`])));
+    const A = await synced(c, a), B = await synced(c, b), say = async (name: string, t: string) => { await put(a, { [name]: t }); await A.p.scan(); await A.s.go(); };
+    const rows = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('facts', 'docs', 'groups', 'versions')").all() as { name: string }[]).map(({ name }) => [name, db.prepare(`SELECT * FROM ${name}`).all() as Record<string, string | number | null>[]] as const);
+    await say("n0.md", "written after the backup"); await say("n2.md", "this as well"); await B.s.go();
+    if (how === "emptied") { c.room = await room(); c.files.clear(); } else for (const [t, all] of rows) { db.exec(`DELETE FROM ${t}`); for (const r of all) db.prepare(`INSERT INTO ${t} VALUES (${Object.keys(r).map(() => "?").join(",")})`).run(...Object.values(r)); }
+    await A.s.go(); for (let i = 0; i < 12; i++) await say("n1.md", `A goes on writing ${"on and ".repeat(i)}on`); assert.ok(c.room.changes(0).seq > B.p.link!.cursor, "the count alone wouldn't tell"); for (let i = 0; i < 2; i++) { await B.s.go(); await A.s.go(); }
+    const all = async (dir: string) => Object.fromEntries(await Promise.all((await fs.readdir(dir)).filter((q) => q.endsWith(".md")).sort().map(async (q) => [q, await text(dir, q)] as const))), one = await all(a), two = await all(b);
+    assert.deepEqual(one, two, how); assert.deepEqual([A.s.status.state, B.s.status.state], ["ok", "ok"]); assert.ok(Object.values(one).includes("written after the backup") && Object.values(one).includes("this as well"), JSON.stringify(one)); assert.equal(one["n1.md"], `A goes on writing ${"on and ".repeat(11)}on`); if (how === "emptied") assert.equal(Object.keys(one).length, 5, "what B had was only an earlier version, and no other document"); await A.stop(); await B.stop();
+  }
+});
+test("the web app loads everything again if the cloud came back empty or older, and what is being written isn't lost", async () => {
+  const c = await cloud(), kept = await c.add("Kept.txt", "kept"), edited = await c.add("Edited.txt", "first"); for (let i = 0; i < 20; i++) await c.edit(edited.id, `draft ${i}`);
+  await browser(c, async (store, has) => {
+    const at = () => (store as unknown as { cursor: number }).cursor, told: string[] = [], rows: Doc[] = []; store.on((e) => { if (e.type === "notice") told.push(e.text); if (e.type === "rows") rows.push(...e.docs); }); assert.ok(at() > 20);
+    c.room = await room(); await c.add("Kept.txt", "kept, from the backup", { id: kept.id }); store.syncNow(); await until("the older cloud", () => at() < 10); assert.equal(has(kept.id)!.size, 21); assert.equal(has(edited.id)!.gone, true); assert.ok(rows.some((d) => d.id === edited.id && d.gone), "the window hears that it is gone"); assert.match(told.join(), /emptied or put back/); assert.equal(told.length, 1);
+    // Somebody was writing in it all the while.
+    const r = await store.write(edited.id, bytes("an hour of work"), edited.hash); assert.match(r.copied!, /Edited \(your edits/); assert.equal(str(c.files.get(c.docs().find((d) => d.path === r.copied)!.hash)!), "an hour of work"); assert.equal(has(r.id)!.gone, false);
+    // Another cloud whose count is past the old one.
+    c.room = await room(); while (c.room.changes(0).seq < 60) await c.add(`More ${n}.txt`, "x"); store.syncNow(); await until("the other cloud", () => at() >= 60); assert.equal(has(kept.id)!.gone, true); assert.equal(told.length, 2);
+  });
+});
+test("the web app comes back with an upload the cloud can't take just now, and with one it has forgotten", async () => {
+  const c = await cloud(), one = await c.add("One.txt", "first"), two = await c.add("Two.txt", "second"); await browser(c, async (store, has) => {
+    c.busy = 1; const t = Date.now(), r = await store.write(one.id, bytes("first, and more"), one.hash); assert.equal(r.copied, undefined); assert.equal(c.busy, 0); assert.ok(Date.now() - t > 1000); assert.equal(str(c.files.get(c.doc(one.id)!.hash)!), "first, and more");
+    c.room = await room(); await c.add("One.txt", "first", { id: one.id }); const s = await store.write(two.id, bytes("second, and more"), two.hash); assert.match(s.copied!, /Two \(your edits/); assert.equal(has(two.id)!.gone, true); assert.ok(c.docs().some((d) => d.path === s.copied));
+  });
+});
+test("a cloud that went on after a backup, so that its count is past the old one, is recognised as well", async () => {
+  const c = await cloud(), dir = await folder("epoch"); await put(dir, { "One.txt": "1" }); const { p, s, stop } = await synced(c, dir), seq = p.link!.cursor; c.room = await room(); while (c.room.changes(0).seq <= seq + 5) await c.add(`Other ${n}.txt`, "x");
+  await s.go(); assert.equal(s.status.state, "ok"); assert.ok(c.doc(row(p, "One.txt").id)); assert.ok(names(p).length > 5); await stop();
+});
+test("a document the cloud doesn't know starts a comparison, and isn't stuck for ever", async () => {
+  const c = await cloud(), dir = await folder("unknown"); await put(dir, { "One.txt": "1", "Two.txt": "2" }); const { p, s, stop } = await synced(c, dir), one = row(p, "One.txt"), real = c.room.changes.bind(c.room);
+  // An older cloud that doesn't say which one it is, and lost one document without its count going back.
+  const fresh = await room(); for (const d of c.docs()) if (d.id !== one.id) fresh.commit({ id: d.id, base: 0, hash: d.hash, size: d.size, by: d.by, meta: { ...HERE, path: d.path, grp: d.grp, col: d.col, ord: d.ord, lt: d.lt } }); while (fresh.changes(0).seq < real(0).seq) fresh.meta([], [{ id: "groupgroup1", name: "g", x: 0, y: 0, lt: fresh.changes(0).seq + 1, gone: false }]);
+  const says = fresh.changes.bind(fresh); fresh.changes = (...a) => { const { epoch: _, ...r } = says(...a); return r; }; c.room = fresh; await p.write(one.id, bytes("1 and more"), (await p.read(one.id)).stamp); await s.go();
+  assert.equal(s.status.state, "ok", s.status.error); assert.equal(str(c.files.get(c.doc(one.id)!.hash)!), "1 and more"); await stop();
+});
+test("contents that are here already keep the date they have here, whatever the cloud says", async () => {
+  const c = await cloud(), dir = await folder("dates"), old = new Date(Date.UTC(2018, 1, 3)); await put(dir, { "One.txt": "the same" }); await fs.utimes(path.join(dir, "One.txt"), old, old);
+  // As an older version left it: the time it was sent.
+  const p = await open(dir, { wall: { id: WALL, name: "W" } }), { id } = row(p, "One.txt"); await c.add("One.txt", "the same", { id }); assert.ok(c.doc(id)!.at > old.getTime() + 1e10); await p.close();
+  const { p: q, s, stop } = await synced(c, dir), d = row(q, "One.txt"); assert.equal(s.status.state, "ok"); assert.equal(d.id, id); assert.ok(d.cloud); assert.equal(d.at, old.getTime());
+  await q.run(() => q.replaceNow(d, bytes("the same"), c.doc(id)!)); assert.equal(d.at, old.getTime()); await stop();
+});
+test("many moves go to the cloud in lots", async () => {
+  const c = await cloud(), dir = await folder("lots"); await put(dir, Object.fromEntries(Array.from({ length: 1100 }, (_, i) => [`${i % 40}/f${i}.txt`, "x"]))); const { p, s, stop } = await synced(c, dir); c.lots.length = 0;
+  for (const d of p.live()) p.set(d, { rows: 9, lt: d.lt + 1 }); await s.go(); assert.equal(s.status.state, "ok", s.status.error); assert.deepEqual(c.lots.map(([d]) => d), [1000, 100]); assert.ok(c.docs().every((d) => d.rows === 9)); await stop();
+});
+
+// ── What the app writes for itself ──────────────────────────────────────────
+
+test("what is remembered is put aside only if it is broken, not because it can't be opened right now", async () => {
+  const { SqliteKeeper } = await get("keep"), dir = await folder("kept"), file = path.join(tmp, "dbs", "kept.db"), asides = async () => (await fs.readdir(path.dirname(file))).filter((f) => f.startsWith("kept.db.damaged")).length;
+  await put(dir, Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`f${i}.txt`, `text ${i}`]))); let p = await open(dir, { keeper: new SqliteKeeper(file) }); const { id } = row(p, "f7.txt"); await p.close();
+  // Not a file at all for a moment, as when a disk or a rule is in the way.
+  await fs.rename(file, `${file}.away`); await fs.mkdir(file); assert.throws(() => new SqliteKeeper(file), /Nothing of it is lost/); await fs.rmdir(file); await fs.rename(`${file}.away`, file); assert.equal(await asides(), 0);
+  p = await open(dir, { keeper: new SqliteKeeper(file) }); assert.equal(row(p, "f7.txt").id, id); await p.close();
+  // Somebody else's text in the middle of it, which shows only when everything is read.
+  const h = await fs.open(file, "r+"), { size } = await h.stat(); for (let at = 4096 * 3; at < size; at += 4096) await h.write(Buffer.alloc(4096, 0x5a), 0, 4096, at); await h.close();
+  const keeper = new SqliteKeeper(file); p = await open(dir, { keeper }); assert.equal(p.live().length, 400); assert.match(keeper.damaged, /damaged/); assert.equal(await asides(), 1); await p.close(); p = await open(dir, { keeper: new SqliteKeeper(file) }); assert.equal(p.live().length, 400);
+  await fs.writeFile(path.join(tmp, "dbs", "none.db"), "this is no database, whatever it is called ".repeat(60)); assert.match(new SqliteKeeper(path.join(tmp, "dbs", "none.db")).damaged, /damaged/);
+});
+test("settings survive a broken file, and one that can't be read isn't taken for a first start", { skip }, async () => {
+  const { keepFile, readKept } = await get("own"), dir = await folder("own"), file = path.join(dir, "in/settings.json"); assert.equal(readKept(file), null);
+  await keepFile(file, { device: "a", n: 1 }); await keepFile(file, { device: "a", n: 2 }); await keepFile(file, { device: "a", n: 2 }); assert.deepEqual(readKept(file), { device: "a", n: 2 }); assert.equal((await fs.stat(file)).mode & 0o777, 0o600); assert.equal((await fs.stat(`${file}.before`)).mode & 0o777, 0o600);
+  for (const bad of ["", "{\"device\": \"a", "null", "[]"]) { await fs.writeFile(file, bad); assert.deepEqual(readKept(file), { device: "a", n: 1 }, JSON.stringify(bad)); assert.equal(await text(`${file}.damaged`), bad); await keepFile(file, { device: "a", n: 2 }); assert.deepEqual(JSON.parse(await text(`${file}.before`)), { device: "a", n: 1 }, "a broken one never becomes the good one"); }
+  await fs.chmod(file, 0); assert.throws(() => readKept(file), /EACCES/); await fs.chmod(file, 0o600); assert.deepEqual(readKept(file), { device: "a", n: 2 }); assert.deepEqual((await fs.readdir(path.dirname(file))).sort(), ["settings.json", "settings.json.before", "settings.json.damaged"]);
+});
+test("a computer that was set up from a copy of another one gets an id of its own, and they hear from each other", async () => {
+  const { SqliteKeeper } = await get("keep"), dir = await folder("twins"), one = path.join(tmp, "dbs", "twin-a.db"), two = path.join(tmp, "dbs", "twin-b.db"), layout = path.join(dir, ".wall/layout"); await put(dir, Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`A/f${i}.txt`, "x"])));
+  const share = (p: Place) => (p as unknown as { share(): Promise<void> }).share(), spot = (p: Place) => { const [g] = [...p.groups.values()]; return [g!.name, g!.x]; }, move = async (p: Place, x: number) => { const [g] = [...p.groups.values()]; await p.patch([], [{ id: g!.id, name: `At ${x}`, x, y: 40 }]); await share(p); };
+  let a = await open(dir, { device: "samesamesame", keeper: new SqliteKeeper(one) }); await share(a); await a.close();
+  const ids: string[] = [], ear = (p: Place) => p.on((e: PlaceEvent) => { if (e.type === "twin") ids.push(e.id); });
+  // Opening it again and again is no reason for another id.
+  for (let i = 0; i < 3; i++) { a = await open(dir, { device: "samesamesame", keeper: new SqliteKeeper(one) }); ear(a); await move(a, i); await a.scan(); await a.scan(); await a.close(); } assert.deepEqual(ids, []); assert.equal((await fs.readdir(layout)).length, 1); await fs.copyFile(one, two);
+  a = await open(dir, { device: "samesamesame", keeper: new SqliteKeeper(one) }); ear(a); const b = await open(dir, { device: "samesamesame", keeper: new SqliteKeeper(two) }); ear(b);
+  await move(a, 111); await b.scan(); await share(b); await a.scan(); assert.equal(ids.length, 1); assert.notEqual(ids[0], "samesamesame"); assert.deepEqual(spot(b), ["At 111", 111]);
+  await move(b, 222); await a.scan(); assert.deepEqual(spot(a), ["At 222", 222]); await move(a, 333); await b.scan(); assert.deepEqual(spot(b), ["At 333", 333]); assert.equal(ids.length, 1, "once is enough"); assert.equal((await fs.readdir(layout)).length, 2);
+});
+test("a file that could be a program is shown and not opened, unless somebody at the computer says so", async () => {
+  const { openHere } = await get("handoff"), did: string[] = [], as = (yes: boolean) => ({ ask: async (m: string, d: string) => { did.push(`${m} ${d}`); return yes; }, open: async (f: string) => { did.push(`open ${f}`); return ""; }, show: (f: string) => { did.push(`show ${f}`); } });
+  for (const f of ["/a/Plan.docx", "/a/page.html"]) { await openHere(f, as(false)); assert.deepEqual(did.splice(0), [`open ${f}`]); }
+  for (const f of ["Update.command", "a.terminal", "a.bat", "a.lnk", "a.app", "a.js", "a.sh", "noending", "Plan.docx.exe"]) { await openHere(`/a/${f}`, as(false)); const [asked, then] = did.splice(0); assert.match(asked!, /could be a program/); assert.equal(then, `show /a/${f}`); }
+  await openHere("/a/Update.command", as(true)); assert.equal(did.splice(0)[1], "open /a/Update.command"); await openHere("/a/Plan\u202excod.exe", as(false)); assert.match(did[0]!, /^Open Planxcod\.exe\?/); await assert.rejects(openHere("/a/x.pdf", { ...as(true), open: async () => "no program for it" }), /no program/);
+});
+

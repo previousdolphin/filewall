@@ -2,7 +2,7 @@
 // from, so an unchanged document is never drawn twice, not even after a restart.
 import DOMPurify from "dompurify";
 import { PAGE_H, PAGE_W } from "../../shared/lattice.ts";
-import { canEdit, kindOf } from "../../shared/paths.ts";
+import { canEdit, kindOf, titleOf } from "../../shared/paths.ts";
 import { isPlay, playHtml, readPlay } from "../../shared/play.ts";
 import { really } from "../../shared/really.ts";
 import { readText, startOf } from "../../shared/text.ts";
@@ -21,9 +21,9 @@ interface Job { id: string; key: string; path: string; read: () => Promise<Uint8
 
 /** Names one exact set of pages. */
 export const keyOf = (d: Pick<Doc, "id" | "stamp">) => `${d.id}.${d.stamp}`;
-const MB = 1024 * 1024, MOST: Partial<Record<Kind, number>> = { docx: 80 * MB, pdf: 400 * MB, image: 120 * MB, md: 3 * MB, txt: 25 * MB, html: 4 * MB, sheet: 25 * MB, slides: 150 * MB, rtf: 20 * MB, odt: 60 * MB, epub: 80 * MB, doc: 40 * MB, iwork: 80 * MB, play: 12 * MB, mail: 30 * MB };
+const MB = 1024 * 1024, MOST: Partial<Record<Kind, number>> = { docx: 80 * MB, pdf: 400 * MB, image: 120 * MB, md: 3 * MB, txt: 25 * MB, html: 4 * MB, sheet: 25 * MB, slides: 150 * MB, rtf: 20 * MB, odt: 60 * MB, epub: 80 * MB, doc: 40 * MB, iwork: 80 * MB, play: 12 * MB, mail: 30 * MB, view: 8 * MB };
 /** Whether a file can be shown as pages. What is still in someone's cloud is only fetched when it is opened. */
-export const drawable = (d: Doc, fetch = false): boolean => d.size <= (MOST[kindOf(d.path)] ?? 0) && (fetch || !d.away);
+export const drawable = (d: Doc, fetch = false): boolean => !d.shut && d.size <= (MOST[kindOf(d.path)] ?? 0) && (fetch || !d.away);
 
 /** Long logs and data can be looked at, but not written in. */
 export const editable = (d: Doc): boolean => canEdit(d.path) && drawable(d, true) && (kindOf(d.path) === "docx" || d.size <= 3 * MB);
@@ -155,6 +155,8 @@ async function work(): Promise<void> {
         s = { ...s, pages: r.pages, looks: r.looks, fonts: names };
       } else if (isPlay(job.path)) {
         s.pages = await (await import("./flow-pages.ts")).setHtml(playHtml(readPlay(job.path, readText(bytes).text)), "play");
+      } else if (kind === "view") {
+        s.pages = (await import("./view-pages.ts")).viewPages(bytes, titleOf(job.path));
       } else if (kind === "mail") {
         s.pages = await webPages(await (await import("./away.ts")).readAway("mail", job.path, bytes));
       } else if (kind === "md" || kind === "txt") {

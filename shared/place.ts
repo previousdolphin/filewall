@@ -1,11 +1,11 @@
 // One storage on the wall. The files in it are the documents; there is no import and no export.
 // It remembers where each window hangs, notices what other programs change, and never overwrites work it
 // hasn't seen. It runs the same over a folder, a bucket or a server, in the desktop app and in a browser.
-import { Bundles, projectOf } from "./bundles.ts";
-import { type Disk, Changed, type Entry, type Note, idOf, randomId, sha256 } from "./disk.ts";
-import { arrange, isKey, isSpot, justBelow, Lattice, roomFor, shaped, toSpot } from "./lattice.ts";
-import { baseOf, cleanPath, copyPath, dirOf, extOf, isId, isPath, join, kindOf, staysIn } from "./paths.ts";
-import { deviceOf, depthFor, type DocLine, few, type GroupLine, GROUPS, inOrder, type Layout, lettersOf, nameOfPiece, pieceOf } from "./pieces.ts";
+import { Bundles, homeOf, projectOf } from "./bundles.ts";
+import { type Disk, Changed, denied, DRAWER, type Entry, folderIs, NotAllowed, type Note, idOf, randomId, sha256 } from "./disk.ts";
+import { arrange, isKey, isSpot, justBelow, Lattice, roomFor, settle, shaped, toSpot } from "./lattice.ts";
+import { baseOf, cleanPath, copyPath, dirOf, extOf, folderName, isId, isNoise, isPath, join, kindOf, staysIn } from "./paths.ts";
+import { deviceOf, depthFor, type DocLine, few, type GroupLine, GROUPS, inOrder, type Layout, lettersOf, nameOfPiece, pieceOf, signOf, whoOf } from "./pieces.ts";
 import { dressed } from "./things.ts";
 import type { Doc, Group, GroupPatch, MetaPatch, Place as Spot, Version } from "./types.ts";
 import { worthKeeping } from "./versions.ts";
@@ -14,7 +14,7 @@ export interface Row extends Doc {
   mtime: number;
   key?: string;
   /** What the cloud had, and what the file here was, when the two last agreed. */
-  cloud?: { rev: number; hash: string; lt: number; stamp: string; /** What the cloud calls it, and what it was called here at that time, when its name there can't be used here. */ name?: [there: string, here: string] };
+  cloud?: { rev: number; hash: string; lt: number; stamp: string; /** What the cloud calls it, and what it was called here at that time, when its name there can't be used here. */ name?: [there: string, here: string]; /** What the cloud last called it, if it has got another name here since then. */ was?: string };
   /** The contents that the cloud wouldn't take, because they are too large. */
   refused?: string;
   /** When the file went missing. It gets a few seconds to come back, because Word saves by swapping files. */
@@ -28,14 +28,26 @@ export type PlaceEvent =
   | { type: "notice"; text: string; tone?: "calm" | "warn" }
   | { type: "vanished"; ids: string[] }
   | { type: "looking"; found: number; done: boolean }
-  /** Something may be new in the drawer: other devices leave things there. */
+  /** Something may be new in the drawers: other devices leave things there. */
   | { type: "drawer" }
+  /** Other people have arranged this storage before, and it isn't known whether one of them is the person here. Or that is known now, or it turned out whether the arrangement can be kept in the storage. */
+  | { type: "people" }
+  /** Another computer goes by the same id, for example because it was set up from a copy of this one. This one is called `id` now. */
+  | { type: "twin"; id: string }
+  /** It turned out which storage this is, and `was` is the id it had until now. */
+  | { type: "settled"; was: string }
   /** Something a person did, which other devices should hear about. */
   | { type: "touched" };
 
-export interface Facts { id: string; name: string; tombs: Tomb[]; link: Link | null; heard: Record<string, string>; /** Something was moved here that the other devices haven't been told. */ untold?: boolean; /** How finely this device's part of the index is cut. Missing if it has to be written again. */ depth?: number }
+export interface Facts { id: string; name: string; tombs: Tomb[]; link: Link | null; heard: Record<string, string>; /** Something was moved here that the other devices haven't been told. */ untold?: boolean; /** What this device was called when it wrote its part of the index. */ as?: string; /** How finely this device's part of the index is cut. Missing if it has to be written again. */ depth?: number; /** Whose wall this is. */ who?: string; /** Nobody has said yet. */ asks?: boolean; /** The folders that documents were in before, for their earlier versions. */ trail?: Record<string, string[]>; /** Since when it isn't known which storage this is. */ unsure?: number }
+/** Somebody whose wall is in the storage. */
+/** A larger file in the drawer isn't a part of an index, whatever its name says. */
+const LARGEST_PIECE = 40_000_000;
+export interface Person { who: string; name: string; device: string; at: number }
+/** What the cloud calls it. That can be another name than here, if this computer can't have a file with that name. */
+export const there = (d: Row): string => (d.cloud?.name?.[1] === d.path ? d.cloud.name[0] : d.path);
 /** Which cloud, how much of its news has been heard, and the news that couldn't be followed yet. */
-export interface Link { url: string; cursor: number; held?: Doc[] }
+export interface Link { url: string; cursor: number; /** Which cloud at that address it was. */ epoch?: string; held?: Doc[] }
 /** Where a place keeps its memory between runs. */
 export interface Keeper {
   load(): Promise<{ facts: Facts; docs: Row[]; groups: GroupRow[] } | null>;
@@ -47,12 +59,16 @@ export class NoKeeper implements Keeper { load() { return Promise.resolve(null);
 
 /** More files than this in one storage would fill the memory of an ordinary computer. */
 const MOST = 250_000;
+/** Nobody has to be asked about fewer than this, and of more than that only a sample is looked at again. */
+const MANY = 20, SAMPLE = 60;
 const GRACE = 4000, MAX_READ = 512 * 1024 * 1024, DAY = 86_400_000;
 /** In the folder of versions: the name of the first one, the file as it was before the wall touched it. */
 const FIRST = "first";
 const enc = new TextEncoder(), dec = new TextDecoder();
+const isTag = (id: unknown): id is string => typeof id === "string" && /^[a-z0-9]{8,40}$/.test(id);
+const idIn = (tag: Uint8Array): string => { try { const { id } = JSON.parse(dec.decode(tag)) as { id?: string }; return isTag(id) ? id : ""; } catch { return ""; } };
 
-export interface PlaceOptions { device: string; deviceId?: string; name: string; keeper?: Keeper; watch?: boolean; most?: number; /** Take on the identity of a wall in the cloud, which will fill this storage. */ wall?: { id: string; name: string } }
+export interface PlaceOptions { device: string; deviceId?: string; /** Whether another storage on the same wall has a document of that id. */ elsewhere?: (id: string) => boolean; /** Who is here. Without it, everybody shares one wall. */ who?: { id: string; name: string }; name: string; keeper?: Keeper; watch?: boolean; most?: number; /** Take on the identity of a wall in the cloud, which will fill this storage. */ wall?: { id: string; name: string } }
 
 export class Place {
   id = "";
@@ -69,6 +85,20 @@ export class Place {
   looking = false;
   /** Folders that couldn't be opened the last time everything was looked at. */
   blind: string[] = [];
+  /** The folders in it that have a drawer. */
+  drawers = new Set<string>([""]);
+  /** Whose wall this is. Only the index of the same person's other devices is followed. */
+  who = "";
+  /** The people whose walls are in here too, until the person here has said whether one of them is theirs. */
+  others: Person[] = [];
+  private asks = false;
+  /** It can be read and not written to, so the wall is remembered on this device alone. */
+  shutOut = false;
+  /**
+   * Since when it isn't known which storage this is, or 0. It has been arranged before, but its name tag can't be read,
+   * or hasn't arrived yet. The id is a stopgap until then, and neither other devices nor a cloud hear about it.
+   */
+  unsure = 0;
   /** There is more in it than can hang on one wall. */
   full = false;
   private most: number;
@@ -76,6 +106,7 @@ export class Place {
   trouble = "";
 
   private deviceId: string;
+  private me: { id: string; name: string } | undefined;
   private keeper: Keeper;
   private listeners = new Set<(e: PlaceEvent) => void>();
   private tail: Promise<unknown> = Promise.resolve();
@@ -102,39 +133,117 @@ export class Place {
   away = false;
   /** Nothing was remembered about this storage on this device. */
   private fresh = false;
+  /** How many documents are still in somebody's cloud. */
+  distant = 0;
   /** How many documents there are in each folder, counting the folders inside it. */
   private below = new Map<string, number>();
 
+  private elsewhere: (id: string) => boolean;
+  /** By document, the folders it was in before. */
+  private trail: Record<string, string[]> = {};
   private constructor(disk: Disk, o: PlaceOptions) {
-    this.disk = new Bundles(disk); this.device = o.device; this.deviceId = o.deviceId ?? idOf(o.device); this.name = o.name; this.keeper = o.keeper ?? new NoKeeper(); this.most = o.most ?? MOST;
+    this.elsewhere = o.elsewhere ?? (() => false);
+    this.disk = new Bundles(disk); this.device = o.device; this.deviceId = o.deviceId ?? idOf(o.device); this.me = o.who; this.who = o.who?.id ?? ""; this.name = o.name; this.keeper = o.keeper ?? new NoKeeper(); this.most = o.most ?? MOST;
   }
 
   /** Opens a storage with what is remembered about it. `scan` then finds out what is really there. */
   static async open(disk: Disk, o: PlaceOptions): Promise<Place> {
     const p = new Place(disk, o), was = await p.keeper.load();
     if (was) {
-      p.id = was.facts.id; p.name = was.facts.name; p.tombs = was.facts.tombs; p.link = was.facts.link; p.heard = was.facts.heard ?? {}; p.untold = !!was.facts.untold; p.depth = was.facts.depth;
+      p.id = was.facts.id; p.name = was.facts.name; p.tombs = was.facts.tombs; p.link = was.facts.link; p.heard = was.facts.heard ?? {}; p.untold = !!was.facts.untold; p.depth = was.facts.as && was.facts.as !== p.deviceId ? undefined : was.facts.depth; p.trail = was.facts.trail ?? {}; p.unsure = was.facts.unsure ?? 0;
+      // Before everyone had a wall of their own, nobody was asked who they are. Then it has to be written again.
+      if (was.facts.who === undefined && p.who) { p.depth = undefined; p.asks = true; } else p.who = was.facts.who ?? p.who;
       for (const g of was.groups) if (isId(g.id)) p.groups.set(g.id, soundGroup(g));
       for (const d of was.docs) p.add(soundRow(d));
     }
     if (was) { p.dirty.docs.clear(); p.unshared.clear(); p.unsharedGroups = false; } else await p.fromBefore();
-    if (o.wall) { p.id = o.wall.id; p.name = o.wall.name; await p.tag(); }
+    // Two storages with one id for two files: what is meant for one would go to the other.
+    for (const d of [...p.docs.values()]) if (!d.cloud && p.elsewhere(d.id)) { p.dropRow(d); p.add({ ...d, id: randomId(), rev: 0 }); }
+    if (o.wall) {
+      if (!(await p.bare(o.wall.id))) throw new Error("that folder belongs to another wall already. Pick an empty one");
+      p.id = o.wall.id; p.name = o.wall.name; p.unsure = 0; await p.tag(true); for (const d of p.docs.values()) p.keyed(d, 1);
+    }
     if (!p.id) await p.identity();
-    p.fresh = !was;
+    p.fresh = !was || !!p.unsure;
     p.factsChanged();
     if (o.watch !== false) p.startWatching();
     if (p.untold) p.shareSoon();
     return p;
   }
 
-  /** The storage carries its own name tag, so every device that opens it knows it is the same one. */
+  /**
+   * The storage carries its own name tag, so every device that opens it knows it is the same one. Everything that is kept
+   * in it is filed under that id, so a new one is only made when there certainly is none, and never written over another.
+   */
   private async identity(): Promise<void> {
-    const tag = await this.disk.notes.read("place.json").catch(() => null);
-    if (tag) try { const id = (JSON.parse(dec.decode(tag)) as { id?: string }).id; if (id && /^[a-z0-9]{8,40}$/.test(id)) { this.id = id; return; } } catch { /* write a new one */ }
-    this.id = randomId();
-    await this.tag();
+    const id = await this.tagged();
+    this.id = id || randomId();
+    if (id === null) this.unsure = Date.now(); else if (!id) await this.tag();
   }
-  private async tag(): Promise<void> { await this.disk.notes.write("place.json", enc.encode(JSON.stringify({ id: this.id }))).catch(() => {}); } // a storage that can't be written to still gets a wall
+  /** What the name tag says. Empty if there certainly is none, and null if that can't be known yet. `late` gives up waiting. */
+  private async tagged(late = false): Promise<string | null> {
+    try {
+      const tag = await this.disk.notes.read("place.json"), id = tag && idIn(tag);
+      if (id) return id;
+      // Each piece of the index says where it belongs. The smallest one of every device will do.
+      const least = new Map<string, Note>(), said = new Map<string, number>();
+      for (const n of await this.disk.notes.list("layout")) if (n.name.endsWith(".json") && n.size < (least.get(deviceOf(n.name))?.size ?? LARGEST_PIECE)) least.set(deviceOf(n.name), n);
+      await few([...least.values()].slice(0, 20), async (n) => { const place = await this.disk.notes.read(`layout/${n.name}`).then((b) => (JSON.parse(dec.decode(b!)) as Layout).place, () => ""); if (isTag(place)) said.set(place, (said.get(place) ?? 0) + 1); });
+      const [most] = [...said].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+      if (most) return most[0];
+      if (late) return "";
+      const here = tag || least.size ? null : await this.disk.look?.(DRAWER);
+      return tag || least.size || here?.files.some((e) => baseOf(e.path) === "place.json") || here?.dirs.some((d) => d === "layout" || d === "versions" || d === "names") ? null : "";
+    } catch (e) { if (denied(e)) { this.shutOut = true; if (late) return ""; } return null; }
+  }
+  /** Leaves the name tag, if there is none. If somebody was faster, theirs counts. `over` replaces one that nothing is filed under. */
+  private async tag(over = false): Promise<void> {
+    const mine = enc.encode(JSON.stringify({ id: this.id }));
+    try { await this.disk.notes.write("place.json", mine, "", !over); }
+    catch (e) {
+      const id = e instanceof Changed ? await this.disk.notes.read("place.json").then((b) => b && idIn(b), () => null) : null;
+      if (id) this.id = id; else if (denied(e)) this.shutOut = true; else this.unsure ||= Date.now(); // a storage that can't be written to still gets a wall
+    }
+  }
+  /** Whether nothing is arranged in here yet, or only what belongs to the wall of that id. */
+  private async bare(id: string): Promise<boolean> {
+    const tag = await this.disk.notes.read("place.json");
+    if (!tag || idIn(tag) === id) return true;
+    for (const n of await this.disk.notes.list("layout")) try { if ((JSON.parse(dec.decode((await this.disk.notes.read(`layout/${n.name}`))!)) as Layout).docs.length) return false; } catch { return false; }
+    return true;
+  }
+  /** Looks again which storage this is. After a day without an answer, or if it is certain now that nobody has been here, it keeps the id it has. */
+  private async settleId(): Promise<void> {
+    const was = this.id, late = Date.now() - this.unsure > DAY, id = await this.tagged(late);
+    if (id === null) { if (!this.wondered) { this.wondered = true; this.emit({ type: "notice", text: `${this.name} has been arranged on another device, but what was written down about that hasn't arrived here yet. As soon as it has, it hangs as it does there.` }); } return; }
+    const since = this.unsure; this.unsure = 0;
+    if (id) await this.adopt(id); else { await this.tag(late); if (this.unsure as number) { this.unsure = since; return; } if (this.id !== was) { const now = this.id; this.id = was; await this.adopt(now); } }
+    this.depth = undefined; this.factsChanged();
+    this.emit({ type: "settled", was });
+    if (this.id !== was) this.publish(this.docs.keys(), [...this.groups.values()].filter((g) => !g.gone).map((g) => g.id));
+    this.shareLater();
+  }
+  private wondered = false;
+  /** Saved while it wasn't known which storage this is, so their earlier versions are filed under an id that nobody else has. */
+  private early = new Set<string>();
+  /** Everything gets the ids it has on the other devices. What was moved here in the meantime stays where it is. */
+  private async adopt(id: string): Promise<void> {
+    const was = this.id, docs = this.live(), groups = [...this.groups.values()], as = new Map([...this.below.keys()].map((dir) => [idOf(`${was}//${dir}`), idOf(`${id}//${dir}`)]));
+    this.emit({ type: "rows", docs: docs.map((d) => strip({ ...d, gone: true })), groups: groups.map((g) => ({ ...g, gone: true })) });
+    for (const d of docs) this.dropRow(d);
+    for (const g of groups) this.setGroup({ ...g, lt: 0, gone: true });
+    this.id = id; this.fresh = true; this.heard = {}; this.claims.clear(); this.claimed.clear(); this.heeded.clear();
+    await this.heed();
+    for (const g of groups) { const to = as.get(g.id) ?? g.id; if (!g.gone) this.setGroup({ ...g, id: to }); }
+    for (const d of docs) {
+      const to = this.newId(d.path);
+      this.led.set(d.id, to); this.add({ ...d, id: to, grp: as.get(d.grp) ?? d.grp });
+      if (!this.early.has(d.id)) continue;
+      const at = homeOf(d.path);
+      for (const n of await this.disk.notes.list(`versions/${d.id}`, at).catch(() => [])) try { const b = await this.disk.notes.read(`versions/${d.id}/${n.name}`, at); if (b) { await this.disk.notes.write(`versions/${to}/${n.name}`, b, at, true).catch((e) => { if (!(e instanceof Changed)) throw e; }); await this.disk.notes.remove(`versions/${d.id}/${n.name}`, at); } } catch { /* it stays where it is */ }
+    }
+    this.early.clear();
+  }
 
   /** Takes over what version 0.1 had written down beside the documents. */
   private async fromBefore(): Promise<void> {
@@ -151,7 +260,8 @@ export class Place {
         const stamp = `${d.size.toString(36)}-${Math.round(d.mtime).toString(36)}`;
         this.add({ ...soundRow(d), stamp, key: undefined, ...(d.cloud ? { cloud: { ...d.cloud, stamp: d.cloud.hash === d.hash ? stamp : "" } } : {}) });
       }
-      await this.tag();
+      const id = s.id; await this.tag();
+      if (this.id !== id) for (const d of this.docs.values()) this.keyed(d, 1);
     } catch { /* unreadable: start afresh, the documents are what matters */ }
   }
 
@@ -168,6 +278,8 @@ export class Place {
   }
   /** Whether there is such a folder. */
   knows(dir: string): boolean { return this.below.has(dir); }
+  /** Whether the storage itself is there, whatever is wrong with single files in it. */
+  answers(): Promise<boolean> { return (this.disk.flat || !this.disk.look ? this.disk.notes.read("place.json").then(() => true) : this.disk.look("").then((r) => !!r)).catch(() => false); }
   /** It was here once, and what it was called is still known. */
   remembers(id: string): boolean { return this.names.has(id); }
 
@@ -187,44 +299,66 @@ export class Place {
     await this.tail;
     if (this.sharing) { clearTimeout(this.sharing); if (this.untold || (this.depth !== undefined && this.unshared.size < 50)) await this.share().catch(() => {}); } // a server that is away must not keep this device from remembering
     try { for (let n = 0; ; n++) try { await this.flush(); break; } catch (e) { if (n > 2) throw e; await new Promise((ok) => setTimeout(ok, 200)); } }
-    finally { this.shut = true; this.keeper.close?.(); }
+    finally { this.shut = true; this.keeper.close?.(); this.disk.inner.close?.(); }
   }
 
   // ── Rows ──────────────────────────────────────────────────────────────────
 
   /** Names of documents become names of folders in the drawer, and paths lead to files, so neither may lead out of here. */
-  add(d: Row): void { if (!isId(d.id) || !staysIn(d.path)) return; this.docs.set(d.id, d); this.index(d, 1); this.mark(d.id); this.stale(d.id); }
+  add(d: Row): void { if (!isId(d.id) || !staysIn(d.path)) return; this.docs.set(d.id, d); this.index(d, 1); this.keyed(d, 1); this.mark(d.id); this.stale(d.id); }
   /** Every change to a row goes through here, so the lookups stay right. */
-  set(d: Row, to: Partial<Row>): void { this.index(d, -1); Object.assign(d, to); this.index(d, 1); this.mark(d.id); if (to.path !== undefined || to.lt !== undefined || to.grp !== undefined) this.stale(d.id); }
-  private dropRow(d: Row): void { this.docs.delete(d.id); this.index(d, -1); this.dirty.docs.delete(d.id); this.dirty.gone.add(d.id); this.stale(d.id); this.saveSoon(); }
+  set(d: Row, to: Partial<Row>): void {
+    const moves = to.path !== undefined && to.path !== d.path, was = moves ? d.cloud?.was ?? there(d) : "";
+    if (moves) this.keyed(d, -1);
+    this.index(d, -1); Object.assign(d, to);
+    if (moves && d.cloud) { const { was: _, ...rest } = d.cloud; d.cloud = there(d) === was ? rest : { ...rest, was }; }
+    this.index(d, 1);
+    if (moves) this.keyed(d, 1);
+    this.mark(d.id);
+    if (to.path !== undefined || to.lt !== undefined || to.grp !== undefined) this.stale(d.id);
+  }
+  private dropRow(d: Row): void { this.docs.delete(d.id); this.index(d, -1); this.keyed(d, -1); this.dirty.docs.delete(d.id); this.dirty.gone.add(d.id); this.stale(d.id); this.saveSoon(); }
   private index(d: Row, by: 1 | -1): void {
     const low = d.path.toLowerCase(), dir = dirOf(d.path);
-    count(this.lower, low, by);
+    this.sizes.delete(d.grp); count(this.lower, low, by); if (d.away) this.distant += by;
     for (let k = dir; ; k = dirOf(k)) { count(this.below, k, by); if (!k) break; }
     if (by > 0) { this.byPath.set(d.path, d.id); addTo(this.inDir, dir, d.id); addTo(this.inGrp, d.grp, d.id); }
     else { if (this.byPath.get(d.path) === d.id) this.byPath.delete(d.path); takeFrom(this.inDir, dir, d.id); takeFrom(this.inGrp, d.grp, d.id); }
   }
+  /** What stands for a path in the index. Most documents have it as their id. */
+  private keyOf(path: string): string { return idOf(`${this.id}/${path}`); }
+  /** The documents whose key isn't their id, both ways round. */
+  private odd = new Map<string, string>();
+  private keys = new Map<string, string>();
+  private keyed(d: Row, by: 1 | -1): void {
+    const k = this.keyOf(d.path);
+    if (by < 0) { if (this.odd.get(k) === d.id) this.odd.delete(k); this.keys.delete(d.id); }
+    else if (k !== d.id) { this.odd.set(k, d.id); this.keys.set(d.id, k); }
+  }
+  /** The document at the path that a key stands for. */
+  private byKey(key: string): Row | undefined { const id = this.odd.get(key) ?? (this.keys.has(key) ? "" : key); return this.docs.get(id); }
   private mark(id: string): void { this.dirty.docs.add(id); this.dirty.gone.delete(id); this.saveSoon(); }
-  setGroup(g: GroupRow): void { const was = this.groups.get(g.id); if (!was || was.x !== g.x || was.y !== g.y || was.lt !== g.lt || was.gone !== g.gone || was.name !== g.name) this.stale(null); this.groups.set(g.id, g); this.dirty.groups.add(g.id); this.saveSoon(); }
+  setGroup(g: GroupRow): void { const was = this.groups.get(g.id); if (!was || was.x !== g.x || was.y !== g.y || was.lt !== g.lt || was.gone !== g.gone || was.name !== g.name) this.stale(null); this.sizes.delete(g.id); this.groups.set(g.id, g); this.dirty.groups.add(g.id); this.saveSoon(); }
   private mates(grp: string): Row[] { return [...(this.inGrp.get(grp) ?? [])].map((id) => this.docs.get(id)!); }
   /**
    * An id for a file that is new here. If another device knows the file already, it is the id it has there: earlier
    * versions and suggestions are filed under it. An id another device uses for a different file is never taken.
    */
   private newId(path: string): string {
-    const told = this.claims.get(path)?.id;
-    if (told && !this.docs.has(told) && !this.names.has(told)) return told;
-    let id = idOf(`${this.id}/${path}`);
-    for (let n = 2; this.docs.has(id) || this.names.has(id) || (this.claimed.get(id) ?? path) !== path; n++) id = idOf(`${this.id}/${path}/${n}`);
+    const key = this.keyOf(path), told = this.claims.get(key)?.id;
+    if (told && !this.docs.has(told) && !this.names.has(told) && !this.elsewhere(told)) return told;
+    let id = key;
+    for (let n = 2; this.docs.has(id) || this.names.has(id) || this.elsewhere(id) || (this.claimed.get(id) ?? key) !== key; n++) id = this.keyOf(`${path}/${n}`);
     return id;
   }
-  /** What other devices call the files that aren't here yet, or that have another id here. */
+  /** By key, what other devices call the files that aren't here yet, or that have another id here. */
   private claims = new Map<string, { id: string; lt: number }>();
   private claimed = new Map<string, string>();
   /** The files that was read from, with their stamps. */
   private heeded = new Map<string, string>();
   /** Before new files get their ids. Costs one listing if nothing was written since the last time. */
   private async heed(): Promise<void> {
+    if (this.unsure) return;
     for (const n of await this.disk.notes.list("layout").catch(() => [])) {
       if ((deviceOf(n.name) === this.deviceId && !this.fresh) || !n.name.endsWith(".json") || this.heeded.get(n.name) === n.stamp) continue;
       const s = await this.layoutIn(n);
@@ -232,15 +366,16 @@ export class Place {
     }
   }
   private claim(s: Layout): void {
-    for (const [id, path, , , , , , , at] of s.docs) {
-      if (!isId(id) || !isPath(path) || !staysIn(path) || this.byPath.get(path) === id) continue;
-      const lt = inTime(at), was = this.claims.get(path);
+    for (const [id, other_, , , , , , , at] of s.docs) {
+      const key = other_ || id;
+      if (!isId(id) || !isId(key) || this.byKey(key)?.id === id) continue;
+      const lt = inTime(at), was = this.claims.get(key);
       if (was && (was.lt > lt || (was.lt === lt && was.id <= id))) continue;
       // Two devices that know one document by different names: the later name is the one it has.
-      const other = this.claimed.get(id), o = other !== undefined && other !== path ? this.claims.get(other) : undefined;
-      if (o?.id === id) { if (o.lt > lt || (o.lt === lt && other! < path)) continue; this.claims.delete(other!); }
+      const other = this.claimed.get(id), o = other !== undefined && other !== key ? this.claims.get(other) : undefined;
+      if (o?.id === id) { if (o.lt > lt || (o.lt === lt && other! < key)) continue; this.claims.delete(other!); }
       if (was) this.claimed.delete(was.id);
-      this.claims.set(path, { id, lt }); this.claimed.set(id, path);
+      this.claims.set(key, { id, lt }); this.claimed.set(id, key);
     }
   }
   /**
@@ -248,13 +383,13 @@ export class Place {
    * edited and one that is new. Once the other device says so, each gets the id it has there.
    */
   private async agree(ids: Set<string>): Promise<void> {
-    for (const [path, c] of [...this.claims]) {
-      const there = this.docs.get(this.byPath.get(path) ?? "");
+    for (const [key, c] of [...this.claims]) {
+      const there = this.byKey(key);
       if (!there) continue; // hasn't arrived yet
-      this.claims.delete(path); this.claimed.delete(c.id);
-      const here = this.docs.get(c.id);
+      this.claims.delete(key); this.claimed.delete(c.id);
+      const { path } = there, here = this.docs.get(c.id);
       // What somebody placed here, what the cloud knows by its id, and what has versions of its own keeps its id.
-      if (there === here || (c.lt ? there.lt > 0 : there.lt > 0 || c.id > there.id) || there.cloud || here?.cloud || (here ? here.lt >= c.lt : this.names.has(c.id)) || (await this.disk.notes.list(`versions/${there.id}`).catch(() => [])).length) continue;
+      if (there === here || this.elsewhere(c.id) || (c.lt ? there.lt > 0 : there.lt > 0 || c.id > there.id) || there.cloud || here?.cloud || (here ? here.lt >= c.lt : this.names.has(c.id)) || (await this.disk.notes.list(`versions/${there.id}`, homeOf(path)).catch(() => [])).length) continue;
       const contents = ({ stamp, hash, size, mtime, key, away, by, at }: Row) => ({ stamp, hash, size, mtime, key, away, by, at }), was = here && { ...here };
       this.dropRow(there);
       this.led.set(there.id, c.id);
@@ -305,8 +440,9 @@ export class Place {
     if (this.closed) return;
     const first = !this.docs.size, seen = new Set<string>(), fresh: Entry[] = [], changed = new Set<string>();
     this.looking = true; this.found = 0;
+    if (this.unsure) await this.settleId();
     let told = 0, over = false;
-    const { blind } = await this.disk.walk((files) => {
+    const { blind, drawers } = await this.disk.walk((files) => {
       this.meet(files, seen, fresh, changed);
       this.found += files.length;
       if (this.found > this.most) over = true;
@@ -314,6 +450,7 @@ export class Place {
     }, () => this.closed || over);
     if (this.closed) return;
     this.blind = blind.sort();
+    if (!over) this.drawers = new Set(["", ...drawers]);
     if (over) fresh.length = Math.min(fresh.length, Math.max(0, this.most - this.docs.size));
     if (over && !this.full) this.emit({ type: "notice", tone: "warn", text: `${this.name} holds more than ${this.most.toLocaleString()} files, which is as many as one storage can put on the wall. Pick the folders in it that matter, and all of them will be there.` });
     this.full = over;
@@ -328,7 +465,8 @@ export class Place {
   private async glanceNow(dirs: string[]): Promise<void> {
     if (this.closed) return;
     const seen = new Set<string>(), fresh: Entry[] = [], changed = new Set<string>(), missing: Row[] = [], queue = [...new Set(dirs)], done = new Set<string>();
-    if (queue.includes(".wall")) { queue.splice(queue.indexOf(".wall"), 1); await this.listen(); }
+    const drawers = queue.filter((d) => baseOf(d) === DRAWER);
+    if (drawers.length) { for (const d of drawers) { queue.splice(queue.indexOf(d), 1); this.drawers.add(dirOf(d)); } if (this.unsure) await this.settleId(); await this.listen(); }
     for (let dir = queue.pop(); dir !== undefined; dir = queue.pop()) {
       if (done.has(dir)) continue;
       done.add(dir);
@@ -336,7 +474,7 @@ export class Place {
       let r: Awaited<ReturnType<NonNullable<Disk["look"]>>>;
       try { r = await this.disk.look!(dir); } catch (e) { if (!dir) throw e; this.blind = [...this.blind, dir].sort(); continue; }
       const here = dir ? `${dir}/` : "";
-      if (r) this.meet(r.files, seen, fresh, changed);
+      if (r) { this.meet(r.files, seen, fresh, changed); if (r.drawer) this.drawers.add(dir); else if (dir) this.drawers.delete(dir); }
       const kids = new Set(r?.dirs ?? []);
       for (const id of this.inDir.get(dir) ?? []) if (!seen.has(id) && !kids.has(baseOf(this.docs.get(id)!.path))) missing.push(this.docs.get(id)!);
       // Folders that appeared are looked into; from folders that went, everything is missing.
@@ -364,40 +502,65 @@ export class Place {
 
   /** Works out what new and missing files mean, and tells everyone. */
   private async reckon(fresh: Entry[], missing: Row[], changed: Set<string>): Promise<void> {
-    const at = Date.now(), gone = new Set(missing), added: Entry[] = [];
+    const at = Date.now(), gone = new Set(missing), added: Entry[] = [], carried: [d: Row, from: string][] = [];
     let told = false;
     if (missing.length && fresh.length) {
       const byKey = new Map<string, Row>(), byStamp = new Map<string, Row | null>(), bySize = new Map<number, Row[]>();
       for (const d of missing) { if (d.key) byKey.set(d.key, d); byStamp.set(d.stamp, byStamp.has(d.stamp) ? null : d); if (d.hash) (bySize.get(d.size) ?? bySize.set(d.size, []).get(d.size)!).push(d); }
       for (const e of fresh) {
         // Renamed or moved in Finder or Explorer: it is still the same document.
-        let d = (e.key && byKey.get(e.key)) || byStamp.get(e.stamp) || null;
+        const moved = e.key ? byKey.get(e.key) : undefined;
+        // Some systems give the number of a deleted file to the next new one, so the number alone isn't enough.
+        let d = (moved && (moved.stamp === e.stamp || extOf(moved.path) === extOf(e.path)) && moved) || byStamp.get(e.stamp) || null;
         if (d && !gone.has(d)) d = null;
         if (!d && !e.away && e.size < MAX_READ && bySize.get(e.size)?.some((q) => gone.has(q))) { const h = await this.hashAt(e.path).catch(() => ""); d = bySize.get(e.size)!.find((q) => gone.has(q) && q.hash === h) ?? null; }
         if (!d) { added.push(e); continue; }
-        gone.delete(d); delete d.lost; this.held.delete(d.id);
+        gone.delete(d); delete d.lost; this.held.delete(d.id); carried.push([d, d.path]);
         this.set(d, { path: e.path, mtime: e.mtime, size: e.size, key: e.key, away: e.away, lt: this.after(d), ...(d.stamp === e.stamp ? {} : { stamp: e.stamp, hash: "" }) });
         changed.add(d.id); told = true;
       }
     } else for (const f of fresh) added.push(f); // one at a time: a call can't take a hundred thousand arguments
+    for (const [d, from] of carried) this.left(d.id, from, d.path);
     if (added.length) await this.heed();
-    const groups = added.length ? this.hang(added, changed) : new Set<string>();
+    const groups = added.length ? await this.hang(added, changed) : new Set<string>();
     if (this.claims.size && added.length) await this.agree(changed);
     if (told) this.shareSoon();
     // A computer that opens this for the first time shows it as the others have it, from the start.
     if (this.fresh && added.length) await this.listen();
 
-    const overdue: Row[] = [];
-    for (const d of gone) { if (!d.lost) { d.lost = at; changed.add(d.id); } else if (at - d.lost > GRACE && !this.held.has(d.id)) overdue.push(d); }
-    if (gone.size && !overdue.length) this.later(GRACE + 200);
-    if (overdue.length > 5 && overdue.length > this.docs.size / 2) {
-      // More likely an unplugged drive than a spring clean. Ask before telling every other device.
-      for (const d of overdue) this.held.add(d.id);
-      this.emit({ type: "vanished", ids: overdue.map((d) => d.id) });
-    } else for (const d of overdue) { this.forget(d); changed.add(d.id); }
+    const late: Row[] = [];
+    for (const d of gone) { if (!d.lost) { d.lost = at; changed.add(d.id); } else if (at - d.lost > GRACE && !this.held.has(d.id)) late.push(d); }
+    if (gone.size && !late.length) this.later(GRACE + 200);
+    const overdue = await this.sure(late);
+    // More likely an unplugged drive than a spring clean. Ask before telling every other device, always if it is many. And
+    // a folder that went away as a whole may just not be shared with this person any more, which is no reason to delete it in the cloud.
+    const ask = (overdue.length > 5 && overdue.length > this.docs.size / 2) || (this.link && overdue.length > MANY) ? new Set(overdue) : this.link ? await this.folderGone(overdue) : new Set<Row>();
+    if (ask.size) { for (const d of ask) this.held.add(d.id); this.emit({ type: "vanished", ids: [...ask].map((d) => d.id) }); }
+    for (const d of overdue) if (!ask.has(d)) { this.forget(d); changed.add(d.id); }
     this.publish(changed, groups);
     this.shareLater();
     if (changed.size) this.emit({ type: "touched" }); // other devices should hear about it, whoever did it
+  }
+  /**
+   * Those among them that really aren't there. A list can leave out what it couldn't look at, so each one is asked for by
+   * its name before anything is concluded. Of a great many only some are, and one that is still there speaks for all.
+   */
+  private async sure(late: Row[]): Promise<Row[]> {
+    const hidden = (p: string) => isNoise(baseOf(p)) || dirOf(p).split("/").some((k) => folderIs(k) === "skip"), some = late.length > SAMPLE ? late.filter((_, i) => i % Math.ceil(late.length / SAMPLE) === 0) : late, gone = new Set<Row>();
+    await few(some, async (d) => {
+      // Another file can have the same name but for its capitals, and many disks don't tell the two apart.
+      const e = hidden(d.path) || (this.lower.get(d.path.toLowerCase()) ?? 0) > 1 ? null : await this.disk.stat(d.path).catch(() => undefined);
+      if (e === null) gone.add(d);
+    });
+    return some === late ? late.filter((d) => gone.has(d)) : gone.size === some.length ? late : [];
+  }
+  /** Those among them whose folder isn't there any more either. */
+  private async folderGone(lost: Row[]): Promise<Set<Row>> {
+    const out = new Set<Row>(), dirs = new Map<string, Row[]>();
+    if (this.disk.flat || !this.disk.look) return out;
+    for (const d of lost) { const dir = dirOf(d.path); if (dir) (dirs.get(dir) ?? dirs.set(dir, []).get(dir)!).push(d); }
+    await few(dirs, async ([dir, list]) => { if (!(await this.disk.look!(dir).catch(() => null))) for (const d of list) out.add(d); });
+    return out;
   }
   private after(d: Row): number { return this.now(Math.max(d.lt, d.cloud?.lt ?? 0)); }
   private later(ms: number): void { if (this.closed || !this.unwatch) return; const t = setTimeout(() => { this.timers.delete(t); void this.scan(); }, ms); this.timers.add(t); }
@@ -413,13 +576,21 @@ export class Place {
     });
   }
 
-  /** Finds a place on the wall for new files. */
-  private hang(added: Entry[], changed: Set<string>): Set<string> {
+  /** The very first files are being hung. Until all of them are, nobody is shown a part of them, and nothing is written down. */
+  filling = false;
+  /** Finds a place on the wall for new files. Of a great many it does some at a time, so that everything else goes on. */
+  private async hang(added: Entry[], changed: Set<string>): Promise<Set<string>> {
+    this.filling = !this.groups.size;
+    try { return await this.hangAll(added, changed); } finally { this.filling = false; this.saveSoon(); }
+  }
+  private async hangAll(added: Entry[], changed: Set<string>): Promise<Set<string>> {
+    const turns = new Turns();
     const make = (e: Entry, id: string, p: Spot): void => { this.add({ id, path: e.path, ...p, lt: 0, stamp: e.stamp, hash: "", size: e.size, rev: 0, by: this.device, at: e.mtime, gone: false, mtime: e.mtime, ...(e.key ? { key: e.key } : {}), ...(e.away ? { away: true } : {}) }); changed.add(id); };
     const groups = new Set<string>(), rest: { id: string; path: string; seq?: number }[] = [], entries = new Map<string, Entry>(), taken = new Set<string>();
     added.sort((a, b) => (a.path < b.path ? -1 : 1));
     const joining = new Map<string, { e: Entry; id: string }[]>(), homes = new Map<string, string | null>();
     for (const e of added) {
+      if (turns.over) await turns.give();
       let id = this.newId(e.path);
       while (taken.has(id)) id = randomId();
       taken.add(id);
@@ -437,24 +608,40 @@ export class Place {
     if (!this.groups.size) {
       const plan = arrange(rest, this.name, groupId);
       for (const g of plan.groups) { this.setGroup({ id: g.id, name: g.name, x: g.x, y: g.y, lt: 0, gone: false }); groups.add(g.id); }
-      for (const f of rest) make(entries.get(f.id)!, f.id, plan.places.get(f.id)!);
+      for (const f of rest) { if (turns.over) await turns.give(); make(entries.get(f.id)!, f.id, plan.places.get(f.id)!); }
+      for (const g of plan.groups) this.sizes.set(g.id, { w: g.w, h: g.h });
       return groups;
     }
     // New folders on a wall that is already hung: each branch goes as near as possible to where its parent is.
-    const l = new Lattice(), branches = new Map<string, typeof rest>();
-    for (const g of this.groups.values()) l.setGroup(g);
-    for (const d of this.docs.values()) l.setDoc(d);
-    l.update();
+    const blocks = await this.blocks(this.inGrp.keys(), turns), branches = new Map<string, typeof rest>(), laid = new Map(blocks.map((b) => [b.id, b]));
+    for (const [id, at] of settle(blocks)) Object.assign(laid.get(id)!, at);
     const tops = new Map<string, string>();
     for (const f of rest) { const dir = dirOf(f.path), top = tops.get(dir) ?? tops.set(dir, this.newBranch(dir)).get(dir)!; (branches.get(top) ?? branches.set(top, []).get(top)!).push(f); }
     for (const [top, files] of branches) {
-      const up = dirOf(top), plan = arrange(files.map((f) => ({ ...f, path: up ? f.path.slice(up.length + 1) : f.path })), top ? baseOf(top) : this.name, (dir) => groupId(join(up, dir))), [w, h] = plan.groups.reduce(([a, b], g) => [Math.max(a, g.x + g.w), Math.max(b, g.y + g.h)], [0, 0]), near = this.region(up, l);
-      const at = l.openSpot(near.x, near.y, w, h);
-      for (const g of plan.groups) { const row = { id: g.id, name: g.name, x: g.x + at.x, y: g.y + at.y, lt: 0, gone: false }; this.setGroup(row); l.setGroup(row); groups.add(g.id); }
-      for (const f of files) { make(entries.get(f.id)!, f.id, plan.places.get(f.id)!); l.setDoc(this.docs.get(f.id)!); }
-      l.update();
+      if (turns.over) await turns.give();
+      const up = dirOf(top), plan = arrange(files.map((f) => ({ ...f, path: up ? f.path.slice(up.length + 1) : f.path })), top ? baseOf(top) : this.name, (dir) => groupId(join(up, dir))), [w, h] = plan.groups.reduce(([a, b], g) => [Math.max(a, g.x + g.w), Math.max(b, g.y + g.h)], [0, 0]), near = this.region(up, laid);
+      // What is put down last goes to the nearest spot that is free.
+      const at = settle([...laid.values(), { id: "", ...near, w, h, lt: -1 }]).get("")!;
+      for (const g of plan.groups) { const row = { id: g.id, name: g.name, x: g.x + at.x, y: g.y + at.y, lt: 0, gone: false }; this.setGroup(row); groups.add(g.id); }
+      for (const f of files) { if (turns.over) await turns.give(); make(entries.get(f.id)!, f.id, plan.places.get(f.id)!); }
+      for (const b of await this.blocks(plan.groups.map((g) => g.id), turns)) laid.set(b.id, b);
     }
     return groups;
+  }
+  /** How much room each group takes. Only the ones in which something has changed since are measured again. */
+  private sizes = new Map<string, { w: number; h: number }>();
+  /** These groups as the wall lays them out. */
+  private async blocks(ids: Iterable<string>, turns: Turns): Promise<{ id: string; x: number; y: number; w: number; h: number; lt: number }[]> {
+    const out = [];
+    for (const id of [...ids]) {
+      if (turns.over) await turns.give();
+      const g = this.groups.get(id), docs = this.inGrp.get(id);
+      if (!docs) continue;
+      let s = this.sizes.get(id);
+      if (!s) { const l = new Lattice(); if (g) l.setGroup(g); for (const q of docs) l.setDoc(this.docs.get(q)!); const { w, h } = l.update().bodies[0]!; this.sizes.set(id, (s = { w, h })); }
+      out.push({ id, x: toSpot(g?.x ?? 0), y: toSpot(g?.y ?? 0), ...s, lt: Math.max(g?.lt ?? 0, g?.hold ?? 0) });
+    }
+    return out;
   }
   /** The group that most of a folder's files are in. */
   private homeOf(dir: string): string | null {
@@ -467,10 +654,10 @@ export class Place {
   /** The highest folder above these files that is new. */
   private newBranch(dir: string): string { let top = dir; while (top.includes("/") && !this.below.has(dirOf(top))) top = dirOf(top); return top; }
   /** The foot of the part of the wall that belongs to a folder. */
-  private region(dir: string, l: Lattice): { x: number; y: number } {
+  private region(dir: string, laid: Map<string, { x: number; y: number; h: number }>): { x: number; y: number } {
     for (let d = dir; ; d = dirOf(d)) {
       let x = Infinity, y = -Infinity;
-      for (const [k, ids] of this.inDir) if (k === d || !d || k.startsWith(`${d}/`)) for (const id of ids) { const b = l.groupOf(id); if (b) { x = Math.min(x, b.x); y = Math.max(y, b.y + b.h); } break; }
+      for (const [k, ids] of this.inDir) if (k === d || !d || k.startsWith(`${d}/`)) for (const id of ids) { const b = laid.get(this.docs.get(id)!.grp); if (b) { x = Math.min(x, b.x); y = Math.max(y, b.y + b.h); } break; }
       if (y > -Infinity) return { x, y: y + 2 };
       if (!d) return { x: 0, y: 0 };
     }
@@ -492,11 +679,22 @@ export class Place {
   private glanceOr(dir: string): Promise<void> { return this.disk.look ? this.glance([dir]) : this.scan(); }
   private learn(id: string, stamp: string, hash: string): void { this.known.delete(id + stamp); this.known.set(id + stamp, hash); if (this.known.size > 2000) this.known.delete(this.known.keys().next().value!); }
 
+  /** Does something to the files, and says it in plain words if this person isn't allowed to. */
+  private async asked<T>(job: () => Promise<T>, say: string): Promise<T> { try { return await job(); } catch (e) { throw denied(e) && !(e instanceof NotAllowed) ? new NotAllowed(say) : e; } }
+  /** A new folder of the same name could be read by other people than the old one. So the window keeps the text as a draft. */
+  private async stillIn(dir: string): Promise<void> {
+    if (dir && !this.disk.flat && this.disk.look && !(await this.disk.look(dir).catch(() => null))) throw new NotAllowed(`The folder ${folderName(dir)} isn't there any more, or you can't open it any more.`);
+  }
+  private locked(d: Row): string { return `${baseOf(d.path)} can be read, and changing it isn't allowed for you.`; }
+  /** Whether this person may change a document. Where that can't be known, the first try tells. */
+  async mayChange(id: string): Promise<boolean> { const d = this.need(id); return this.disk.may ? this.disk.may(d.path) : true; }
+
   /** Saves over the file only if it still holds what the edit started from. Otherwise both are kept. */
   write(id: string, bytes: Uint8Array, base: string): Promise<Written> {
     return this.run(async () => {
       const d = this.docs.get(id) ?? this.docs.get(this.led.get(id) ?? ""), hash = await sha256(bytes);
       if (!d) {
+        await this.stillIn(dirOf(this.names.get(id) ?? ""));
         const made = await this.makeNow(this.names.get(id) ?? "Recovered.docx", bytes, null);
         return { id: made.id, stamp: made.stamp, copied: made.path };
       }
@@ -505,19 +703,19 @@ export class Place {
         if (now && now.stamp !== base) {
           // Touched since. Is it really different, or did a backup program only change the date?
           const theirs = await this.hashAt(d.path);
-          if (theirs === hash) { this.follow(d, now, hash); this.publish([id]); return { id, stamp: now.stamp }; }
-          if (theirs !== this.known.get(id + base)) {
-            const spot = justBelow(this.mates(d.grp), id);
+          if (theirs === hash) { this.follow(d, now, hash); this.publish([d.id]); return { id, stamp: now.stamp }; }
+          if (theirs !== (this.known.get(d.id + base) ?? this.known.get(id + base))) {
+            const spot = justBelow(this.mates(d.grp), d.id);
             const made = await this.makeNow(copyPath(d.path, "your edits", new Date()), bytes, spot && { ...spot, ...alikeOf(d) });
             if (now.stamp !== d.stamp) await this.glanceNowOr(dirOf(d.path));
             return { id: made.id, stamp: made.stamp, copied: made.path };
           }
         }
+        if (!now) await this.stillIn(dirOf(d.path));
         try {
-          if (now) await this.keepVersion(d);
-          const e = await this.disk.write(d.path, bytes, now?.stamp ?? null);
+          const e = await this.asked(async () => { if (now) await this.keepVersion(d, now.stamp); return this.disk.write(d.path, bytes, now?.stamp ?? null); }, this.locked(d));
           this.follow(d, e, hash);
-          this.publish([id]);
+          this.publish([d.id]);
           this.emit({ type: "touched" });
           return { id, stamp: e.stamp };
         } catch (e) { if (!(e instanceof Changed) || n > 4) throw e; }
@@ -534,8 +732,7 @@ export class Place {
         const d = this.need(id), { bytes, entry } = await this.disk.read(d.path), before = await sha256(bytes), next = turn(bytes, before);
         if (!next) return null;
         try {
-          await this.keepVersion(d);
-          const e = await this.disk.write(d.path, next, entry.stamp), after = await sha256(next);
+          const e = await this.asked(async () => { await this.keepVersion(d, entry.stamp, before); return this.disk.write(d.path, next, entry.stamp); }, this.locked(d)), after = await sha256(next);
           this.follow(d, e, after); this.publish([id]); this.emit({ type: "touched" });
           return { before, after };
         } catch (e) { if (!(e instanceof Changed) || n > 4) throw e; }
@@ -553,9 +750,9 @@ export class Place {
     for (let n = 0; ; n++) {
       const p = await this.freeName(want);
       try {
-        const e = await this.disk.write(p, bytes, null), id = more.id ?? this.newId(p), groups = new Set<string>();
+        const e = await this.asked(() => this.disk.write(p, bytes, null), `Adding files to ${folderName(dirOf(p)) || this.name} isn't allowed for you.`), id = more.id ?? this.newId(p), groups = new Set<string>();
         if (place) { this.hold(place.grp); groups.add(place.grp); this.add({ id, path: p, ...soundSpot(place), lt: this.now(), stamp: e.stamp, hash, size: e.size, rev: 0, by: this.device, at: Date.now(), gone: false, mtime: e.mtime, key: e.key, ...more }); }
-        else { const c = new Set<string>(); for (const g of this.hang([e], c)) groups.add(g); const d = this.docs.get([...c][0]!)!; this.set(d, { hash, at: Date.now(), lt: this.now() }); this.learn(d.id, d.stamp, hash); this.publish([d.id], groups); return d; }
+        else { const c = new Set<string>(); for (const g of await this.hang([e], c)) groups.add(g); const d = this.docs.get([...c][0]!)!; this.set(d, { hash, at: Date.now(), lt: this.now() }); this.learn(d.id, d.stamp, hash); this.publish([d.id], groups); return d; }
         this.learn(id, e.stamp, hash);
         this.publish([id], groups);
         return this.docs.get(id)!;
@@ -595,18 +792,21 @@ export class Place {
 
   remove(ids: string[]): Promise<void> {
     return this.run(async () => {
-      for (const id of ids) { const d = this.docs.get(id); if (!d) continue; await this.disk.trash(d.path); this.forget(d); }
+      for (const id of ids) { const d = this.docs.get(id); if (!d) continue; await this.asked(() => this.disk.trash(d.path), `${baseOf(d.path)} can be read, and deleting it isn't allowed for you.`); this.forget(d); }
       this.publish(ids);
       this.emit({ type: "touched" });
     });
   }
 
   async versions(id: string): Promise<Version[]> {
-    const d = this.need(id), old = (await this.disk.notes.list(`versions/${id}`).catch(() => [])).map((n) => readVersionName(n.name)).filter((v) => v !== null).sort((a, b) => b.at - a.at);
-    return [{ hash: d.hash, size: d.size, by: d.by, at: d.at }, ...old.filter((v) => v.hash !== d.hash)];
+    const d = this.need(id), old = new Map<string, Version>();
+    await few(await this.kept(d), async ([, list]) => { for (const n of list) { const v = readVersionName(n.name); if (v && v.hash !== d.hash && !old.has(v.hash)) old.set(v.hash, v); } });
+    return [{ hash: d.hash, size: d.size, by: d.by, at: d.at }, ...[...old.values()].sort((a, b) => b.at - a.at)];
   }
   async readVersion(id: string, hash: string): Promise<Uint8Array> {
-    const name = isId(id) && (await this.disk.notes.list(`versions/${id}`)).find((n) => readVersionName(n.name)?.hash === hash)?.name, bytes = name && (await this.disk.notes.read(`versions/${id}/${name}`));
+    const d = this.need(id);
+    let bytes: Uint8Array | null = null;
+    for (const [at, list] of await this.kept(d)) { const name = list.find((n) => readVersionName(n.name)?.hash === hash)?.name; if (name && (bytes = await this.disk.notes.read(`versions/${id}/${name}`, at).catch(() => null))) break; }
     if (!bytes) throw new Error("That version isn't in this storage.");
     if ((await sha256(bytes)) !== hash) throw new Error("That version is damaged, so it can't be used.");
     return bytes;
@@ -614,13 +814,16 @@ export class Place {
 
   // ── Things the cloud asks for (always inside run()) ───────────────────────
 
-  /** Puts the cloud's contents in place. Refuses if the file has been edited since the two last agreed. */
-  async replaceNow(d: Row, bytes: Uint8Array, row: Doc): Promise<boolean> {
+  /**
+   * Puts the cloud's contents in place. Refuses if the file has been edited since the two last agreed.
+   * `safe` is what the cloud has as an earlier version, apart from what was agreed on last.
+   */
+  async replaceNow(d: Row, bytes: Uint8Array, row: Doc, safe = ""): Promise<boolean> {
     const now = await this.disk.stat(d.path);
     if (now) {
       const disk = now.stamp === d.cloud?.stamp ? d.cloud.hash : await this.hashAt(d.path);
-      if (disk === row.hash) { this.follow(d, now, row.hash, row.by, row.at); return true; }
-      if (disk !== d.cloud?.hash) return false;
+      if (disk === row.hash) { this.follow(d, now, row.hash, row.by, now.stamp === d.stamp ? d.at : now.mtime); return true; } // the same already, so it keeps the date it has here
+      if (disk !== d.cloud?.hash && disk !== safe) return false;
     }
     await this.overwriteNow(d, bytes, row);
     return true;
@@ -628,7 +831,7 @@ export class Place {
   /** Only for contents that are already kept somewhere else. */
   async overwriteNow(d: Row, bytes: Uint8Array, row: Doc): Promise<void> {
     const now = await this.disk.stat(d.path);
-    if (now) await this.keepVersion(d);
+    if (now) await this.keepVersion(d, now.stamp);
     this.follow(d, await this.disk.write(d.path, bytes, now?.stamp ?? null), row.hash, row.by, row.at);
   }
   /** `as` is the name to give it here. */
@@ -642,9 +845,10 @@ export class Place {
   async moveFile(d: Row, to: string, exact = false): Promise<void> {
     const named = extOf(to) === extOf(d.path) ? to : `${to}.${extOf(d.path)}`, want = exact && isPath(named) ? named : cleanPath(named, this.sameDir);
     if (want === d.path) return;
-    const p = await this.freeName(want, d.path), e = await this.disk.move(d.path, p), h = d.hash;
+    const from = d.path, p = await this.freeName(want, from), e = await this.asked(() => this.disk.move(from, p), dirOf(from) === dirOf(p) ? "changing its name isn't allowed for you" : "moving it there isn't allowed for you"), h = d.hash;
     this.set(d, { path: p, stamp: e.stamp, mtime: e.mtime, key: e.key, size: e.size, ...(d.cloud && d.cloud.stamp === d.stamp ? { cloud: { ...d.cloud, stamp: e.stamp } } : {}) });
     if (h) this.learn(d.id, e.stamp, h);
+    this.left(d.id, from, p);
   }
   /** Splits off this device's edits as a document of its own, next to the original. */
   async keepCopyNow(d: Row): Promise<Row> {
@@ -677,8 +881,9 @@ export class Place {
 
   // ── Keeping other devices in step through the storage itself ──────────────
   //
-  // Each device keeps an index of every document in files only it writes to (pieces.ts), and reads the others'.
-  // The latest change to each window wins. So a wall in Dropbox looks the same everywhere, with no server.
+  // Each device keeps an index of every document in files only it writes to (pieces.ts), and follows those of the same
+  // person's other devices. The latest change to each window wins. So a wall in Dropbox looks the same on all of
+  // somebody's computers, with no server, and nobody else's wall changes with it.
 
   /** If it doesn't get through, because another device is writing or the line is down, it is tried again until it does. */
   private shareSoon(wait = 2500, again = 500): void {
@@ -704,63 +909,151 @@ export class Place {
     if (!this.unshared.size && !this.unsharedGroups) this.dirty.facts = true;
     if (id === null) this.unsharedGroups = true; else this.unshared.add(id);
   }
+  private get sign(): string { return `${this.who ? `${this.who}.` : ""}${this.deviceId}`; }
+  /** Whether a group has a name of its own, or the one of the folder its documents are in. */
+  private typed(g: GroupRow): boolean {
+    if (!g.name || !g.lt || g.name === this.name) return false;
+    for (const id of this.inGrp.get(g.id) ?? []) { const dir = folderName(dirOf(this.docs.get(id)!.path)); if (dir && (g.name === dir || g.name.endsWith(` / ${dir}`))) return false; }
+    return true;
+  }
+  private calledLike(g: GroupRow): string { for (const id of this.inGrp.get(g.id) ?? []) return folderName(dirOf(this.docs.get(id)!.path)) || this.name; return g.name; }
+  /** The deepest folder that has all of a group's documents in it. */
+  private over(grp: string): string {
+    let at: string[] | null = null;
+    for (const id of this.inGrp.get(grp) ?? []) { const dir = homeOf(this.docs.get(id)!.path).split("/").filter(Boolean); if (!at) at = dir; else { let n = 0; while (n < at.length && at[n] === dir[n]) n++; at.length = n; } if (!at.length) break; }
+    return (at ?? []).join("/");
+  }
+  /** The names people gave to groups, as they were last written down, by the folder whose drawer they are in. */
+  private told = new Map<string, string>();
+  private async tellNames(names: Map<string, Record<string, string>>): Promise<void> {
+    for (const at of this.told.keys()) if (!names.has(at)) { await this.disk.notes.remove(`names/${this.sign}.json`, at).catch(() => {}); this.told.delete(at); }
+    for (const [at, list] of names) { const json = JSON.stringify({ format: 1, names: list }); if (this.told.get(at) === json) continue; await this.disk.notes.write(`names/${this.sign}.json`, enc.encode(json), at); this.told.set(at, json); this.drawers.add(at); }
+  }
+  /** The folders in whose drawers there may be suggestions. Where that isn't known, it is every folder with a drawer. */
+  get asking(): Iterable<string> { const homes = this.disk.notes.homes?.("proposals"); return homes ? new Set(["", ...homes]) : this.drawers; }
+  /** What the same person's other devices call their groups. */
+  private async heardNames(who: string): Promise<Map<string, string>> {
+    const all = new Map<string, string>();
+    await few(this.disk.notes.homes?.("names") ?? this.drawers, async (at) => {
+      if (at) for (const n of await this.disk.notes.list("names", at).catch(() => [])) if (whoOf(n.name) === who && (signOf(n.name) !== this.sign || this.fresh)) try { const { names } = JSON.parse(dec.decode((await this.disk.notes.read(`names/${n.name}`, at))!)) as { names: Record<string, unknown> }; for (const [id, name] of Object.entries(names)) if (isId(id) && typeof name === "string") all.set(id, name.slice(0, 300)); } catch { /* half-written; read again the next time */ }
+    });
+    return all;
+  }
+
   private async share(): Promise<void> {
     if (this.sharing) clearTimeout(this.sharing);
     this.sharing = null;
+    if (this.others.length || this.unsure) return; // first it has to be known whose wall this is
     const depth = Math.max(depthFor(this.docs.size), this.depth ?? 0), all = depth !== this.depth, ids = this.unshared, gs = this.unsharedGroups;
     this.unshared = new Set(); this.unsharedGroups = false;
     const pieces = new Map<number, DocLine[]>();
     for (const id of ids) pieces.set(pieceOf(id, depth), []);
     if (all || (!depth && gs)) pieces.set(0, []);
-    for (const d of this.docs.values()) { const k = pieceOf(d.id, depth), at = pieces.get(k) ?? (all ? pieces.set(k, []).get(k)! : null); if (at) at.push([d.id, d.path, d.grp, d.col, d.ord, d.rows, +d.fit, +d.min, d.lt, d.shape ?? null]); }
-    const groups = (): GroupLine[] => [...this.groups.values()].filter((g) => g.lt > 0 || this.inGrp.has(g.id)).map((g) => [g.id, g.name, g.x, g.y, g.lt, +g.gone, g.set ?? null, g.box ?? null]);
-    const write = (piece: string, docs: DocLine[], gl: GroupLine[]) => this.disk.notes.write(`layout/${nameOfPiece(this.deviceId, piece)}`, enc.encode(JSON.stringify({ format: 1, device: this.device, docs, groups: gl })));
+    for (const d of this.docs.values()) { const k = pieceOf(d.id, depth), at = pieces.get(k) ?? (all ? pieces.set(k, []).get(k)! : null); if (at) at.push([d.id, this.keys.get(d.id) ?? "", d.grp, d.col, d.ord, d.rows, +d.fit, +d.min, d.lt, d.shape ?? null]); }
+    const names = new Map<string, Record<string, string>>(), called = (g: GroupRow): string | 0 | 1 => {
+      if (!g.name) return "";
+      if (!this.typed(g)) return 0;
+      const at = this.over(g.id);
+      if (!at) return g.name;
+      (names.get(at) ?? names.set(at, {}).get(at)!)[g.id] = g.name;
+      return 1;
+    };
+    const groups = (): GroupLine[] => [...this.groups.values()].filter((g) => g.lt > 0 || this.inGrp.has(g.id)).map((g) => [g.id, called(g), g.x, g.y, g.lt, +g.gone, g.set ?? null, g.box ?? null]);
+    const write = async (piece: string, docs: DocLine[], gl: GroupLine[]) => { const name = nameOfPiece(this.sign, piece), stamp = await this.disk.notes.write(`layout/${name}`, enc.encode(JSON.stringify({ format: 2, place: this.id, device: this.device, ...(this.who && this.me?.id === this.who ? { by: this.me.name } : {}), docs, groups: gl }))); if (stamp) this.heard[name] = stamp; };
     try {
       if (depth && (all || gs)) await write(GROUPS, [], groups());
       await few(pieces, ([k, docs]) => write(lettersOf(k, depth), docs, depth ? [] : groups()));
-      if (all) { const mine = new Set([...[...pieces.keys()].map((k) => lettersOf(k, depth)), ...(depth ? [GROUPS] : [])].map((k) => nameOfPiece(this.deviceId, k))); for (const n of await this.disk.notes.list("layout")) if (deviceOf(n.name) === this.deviceId && !mine.has(n.name)) await this.disk.notes.remove(`layout/${n.name}`); }
-      this.depth = depth;
-    } catch (e) { for (const id of ids) this.unshared.add(id); this.unsharedGroups ||= gs; throw e; }
+      if (all || gs) await this.tellNames(names);
+      if (all) { const mine = new Set([...[...pieces.keys()].map((k) => lettersOf(k, depth)), ...(depth ? [GROUPS] : [])].map((k) => nameOfPiece(this.sign, k))); for (const n of await this.disk.notes.list("layout")) if (deviceOf(n.name) === this.deviceId && !mine.has(n.name)) await this.disk.notes.remove(`layout/${n.name}`); }
+      this.depth = depth; if (this.shutOut) { this.shutOut = false; this.emit({ type: "people" }); }
+    } catch (e) {
+      for (const id of ids) this.unshared.add(id); this.unsharedGroups ||= gs;
+      if (!denied(e)) throw e;
+      if (!this.shutOut) { this.shutOut = true; this.emit({ type: "people" }); }
+      return; // asking again and again wouldn't change that
+    }
     if (!this.sharing) this.untold = false;
     this.factsChanged();
   }
+  /** This device goes by another id from now on. Everything is written once more under that. */
+  rename(id: string): void { if (id === this.deviceId) return; this.deviceId = id; this.depth = undefined; this.told.clear(); this.factsChanged(); this.shareSoon(); }
+  /** Whether a part of the index that this device should have written says something later than this device knows. */
+  private strange(s: Layout): boolean { return s.docs.some(([id, , , , , , , , at]) => { const d = isId(id) ? this.docs.get(id) : undefined; return !!d && inTime(at) > d.lt; }) || s.groups.some(([id, , , , at]) => { const g = isId(id) ? this.groups.get(id) : undefined; return !!g && inTime(at) > g.lt; }); }
   /** What was read during this look, so that nothing is fetched twice. A very large index is, to spare the memory. */
   private layouts = new Map<string, Layout>();
   private async layoutIn(n: Note): Promise<Layout | null> {
-    const have = this.layouts.get(n.name + n.stamp), bytes = have ? null : await this.disk.notes.read(`layout/${n.name}`).catch(() => null);
+    const have = this.layouts.get(n.name + n.stamp), bytes = have || n.size > LARGEST_PIECE ? null : await this.disk.notes.read(`layout/${n.name}`).catch(() => null);
     if (have || !bytes) return have ?? null;
-    try { const s = JSON.parse(dec.decode(bytes)) as Layout; if (!Array.isArray(s.docs) || !Array.isArray(s.groups)) return null; if (this.layouts.size < 40) this.layouts.set(n.name + n.stamp, s); this.heeded.set(n.name, n.stamp); return s; } catch { return null; }
+    try { const s = JSON.parse(dec.decode(bytes)) as Layout; if (!Array.isArray(s.docs) || !Array.isArray(s.groups)) return null;
+      // Until version 0.3 the index had the paths themselves.
+      if (s.format !== 2) for (const l of s.docs) { const k = isPath(l[1]) && staysIn(l[1]) ? this.keyOf(l[1]) : "/"; l[1] = k === l[0] ? "" : k; }
+      if (this.layouts.size < 40) this.layouts.set(n.name + n.stamp, s); this.heeded.set(n.name, n.stamp); return s; } catch { return null; }
   }
-  /** Takes over what was moved on other devices. The first time a storage is opened here, that is everything. */
+  /** Whose walls are in here, apart from the one of the person here. */
+  private async people(notes: Note[]): Promise<Person[]> {
+    const last = new Map<string, Note>(), out: Person[] = [];
+    for (const n of notes) { const who = whoOf(n.name), was = last.get(who); if (who !== this.who && deviceOf(n.name) !== this.deviceId && (!was || n.stamp.length > was.stamp.length)) last.set(who, n); }
+    for (const [who, n] of last) { const s = await this.layoutIn(n); if (s) out.push({ who, name: String(s.by ?? "").slice(0, 60), device: String(s.device ?? "").slice(0, 60), at: s.docs.reduce((m, l) => Math.max(m, inTime(l[8])), 0) }); }
+    return out.sort((a, b) => b.at - a.at);
+  }
+  /** Says whether one of the others is the person here, on another computer. If not, this wall is a new one that starts out like theirs. */
+  settle(who: string | null): Promise<void> {
+    return this.run(async () => {
+      if (who !== null && !this.others.some((p) => p.who === who)) throw new Error("There is nobody of that name in this folder.");
+      if (who !== null) this.who = who;
+      this.others = []; this.asks = false; this.depth = undefined; this.heard = {};
+      this.factsChanged();
+      await this.listen();
+      this.shareSoon();
+      this.emit({ type: "people" });
+    });
+  }
+
+  /** Takes over what was moved on the same person's other devices. The first time a storage is opened here, that is everything anybody has arranged. */
   private async listen(): Promise<void> {
+    if (this.unsure) { this.emit({ type: "drawer" }); return; }
     const ids = new Set<string>(), gs = new Set<string>(), given = new Set<string>(), mine = this.fresh;
+    const all = (await this.disk.notes.list("layout").catch(() => [])).filter((n) => n.name.endsWith(".json")).sort((a, b) => inOrder(a.name, b.name));
+    if (mine || this.asks) {
+      this.others = this.who && !all.some((n) => whoOf(n.name) === this.who && deviceOf(n.name) !== this.deviceId) ? await this.people(all) : [];
+      if (this.asks !== this.others.length > 0) { this.asks = !this.asks; this.factsChanged(); }
+      if (this.others.length) this.emit({ type: "people" });
+    }
+    // A new wall starts out like the one that was arranged last.
+    const like = this.others[0]?.who ?? this.who, from = mine ? like : this.who, notes = all.filter((n) => whoOf(n.name) === from), news = notes.some((n) => (deviceOf(n.name) !== this.deviceId || mine) && this.heard[n.name] !== n.stamp), none = new Map<string, string>(); let names = news ? await this.heardNames(from) : none;
     this.fresh = false;
-    const notes = (await this.disk.notes.list("layout").catch(() => [])).filter((n) => n.name.endsWith(".json")).sort((a, b) => inOrder(a.name, b.name)), offered = new Map<string, Map<string, GroupRow>>();
+    const offered = new Map<string, Map<string, GroupRow>>();
     /** Among windows that nobody has moved, a new device takes the word of the first one that has them. */
     const counts = (lt: number, was: number, id: string) => lt > was || (mine && !lt && !was && !given.has(id));
     /** Groups that aren't here. They are hung only once a document needs them. */
-    const offer = (name: string, s: Layout) => { const to = offered.get(deviceOf(name)) ?? offered.set(deviceOf(name), new Map()).get(deviceOf(name))!; for (const [id, called, x, y, at, , set, box] of s.groups) if (isId(id) && isSpot(x) && isSpot(y)) to.set(id, { id, name: String(called ?? "").slice(0, 300), x, y, lt: inTime(at), gone: false, ...dressed({ set, box }) }); return to; };
+    const nameIn = (id: string, called: string | 0 | 1, was = "") => (typeof called === "string" ? called.slice(0, 300) : called === 1 ? (names.get(id) ?? was) : was);
+    const offer = (name: string, s: Layout) => { const to = offered.get(deviceOf(name)) ?? offered.set(deviceOf(name), new Map()).get(deviceOf(name))!; for (const [id, called, x, y, at, , set, box] of s.groups) if (isId(id) && isSpot(x) && isSpot(y)) to.set(id, { id, name: nameIn(id, called), x, y, lt: inTime(at), gone: false, ...dressed({ set, box }) }); return to; };
     for (const n of notes) {
-      if ((deviceOf(n.name) === this.deviceId && !mine) || this.heard[n.name] === n.stamp) continue;
+      if (this.heard[n.name] === n.stamp) continue;
       const s = await this.layoutIn(n);
       if (!s) continue; // half-written; the next look reads it again
+      // What stands under this device's own name is what it wrote itself. If not, somebody else writes there too.
+      if (deviceOf(n.name) === this.deviceId && !mine) {
+        if (!this.strange(s)) { this.heard[n.name] = n.stamp; this.dirty.facts = true; continue; }
+        this.rename(randomId()); this.emit({ type: "twin", id: this.deviceId }); names = await this.heardNames(from);
+      }
       try {
         this.claim(s);
         if (this.claims.size) await this.agree(ids);
         // Other people can write these files as well, so only what makes sense is taken over.
-        for (const [id, called, x, y, at, gone, set, box] of s.groups) { const g = isId(id) ? this.groups.get(id) : undefined; if (!g || !isSpot(x) || !isSpot(y)) continue; const lt = inTime(at); if (counts(lt, g.lt, id)) { this.setGroup({ ...g, name: String(called ?? "").slice(0, 300), x, y, lt, gone: !!gone && !this.inGrp.has(id), ...dressed({ set, box }) }); gs.add(id); given.add(id); } }
+        for (const [id, called, x, y, at, gone, set, box] of s.groups) { const g = isId(id) ? this.groups.get(id) : undefined; if (!g || !isSpot(x) || !isSpot(y)) continue; const lt = inTime(at); if (counts(lt, g.lt, id)) { this.setGroup({ ...g, name: called === 0 && this.typed(g) ? this.calledLike(g) : nameIn(id, called, g.name), x, y, lt, gone: !!gone && !this.inGrp.has(id), ...dressed({ set, box }) }); gs.add(id); given.add(id); } }
         offer(n.name, s);
         let known = false, late = false;
-        for (const [id, path, grp, col, ord, rows, fit, min, at, shape] of s.docs) {
+        for (const [id, key, grp, col, ord, rows, fit, min, at, shape] of s.docs) {
           if (!isKey(col) || !isKey(ord) || !isSpot(rows)) continue;
-          const lt = inTime(at), d = this.docs.get(id) ?? this.docs.get(this.byPath.get(path) ?? "");
+          const lt = inTime(at), d = this.docs.get(id) ?? this.byKey(key || id);
           if (!d || !counts(lt, d.lt, d.id)) continue;
           if (!this.groups.has(grp)) {
-            const from = offered.get(deviceOf(n.name))!, file = notes.find((q) => q.name === nameOfPiece(deviceOf(n.name), GROUPS));
+            const from = offered.get(deviceOf(n.name))!, file = notes.find((q) => q.name === nameOfPiece(signOf(n.name), GROUPS));
             if (!from.has(grp) && !known && file) { known = true; const q = await this.layoutIn(file); if (q) offer(file.name, q); }
             const g = from.get(grp);
             if (!g) { late = true; continue; } // the group is still on its way
-            this.setGroup(g);
+            this.setGroup(g.name || !s.groups.some((l) => l[0] === grp && l[1] === 0) ? g : { ...g, name: folderName(dirOf(d.path)) || this.name });
           }
           this.set(d, { grp, col, ord, rows, fit: !!fit, min: !!min, ...shaped({ shape }), lt }); ids.add(d.id); gs.add(grp); given.add(d.id);
           const g = this.groups.get(grp)!; if (g.gone) this.setGroup({ ...g, gone: false });
@@ -779,22 +1072,46 @@ export class Place {
   private need(id: string): Row { const d = this.docs.get(id); if (!d) throw new Error("That document isn't on the wall any more."); return d; }
   private async hashAt(path: string): Promise<string> { return sha256((await this.disk.read(path)).bytes); }
 
-  private async keepVersion(d: Row): Promise<void> {
-    const dir = `versions/${d.id}`, all = (await this.disk.notes.list(dir)).map((n) => n.name), names = all.filter((n) => readVersionName(n)).sort(byAge), hash = await this.hashAt(d.path);
+  /**
+   * The earlier versions of a document, by the folders whose drawers they are in. Versions never go along when it moves:
+   * whoever cleans a file and then puts it where more people can read it doesn't mean the uncleaned text. So its own
+   * folder is asked, the ones it is known to have been in, and the top, where all of them were until version 0.3. Only if
+   * nothing is there can it have been moved without this device noticing, and then the other drawers are asked as well.
+   */
+  private async kept(d: Row): Promise<[at: string, list: Note[]][]> {
+    const near = [...new Set([homeOf(d.path), ...(this.trail[d.id] ?? []), ""])].filter((at) => this.drawers.has(at)), found = new Map<string, Note[]>();
+    const ask = (homes: string[]) => few(homes, async (at) => { const list = await this.disk.notes.list(`versions/${d.id}`, at).catch(() => []); if (list.length) found.set(at, list); });
+    await ask(near);
+    if (!found.size) await ask((this.disk.notes.homes?.(`versions/${d.id}`) ?? (this.drawers.size <= 500 ? [...this.drawers] : [])).filter((at) => !near.includes(at)));
+    return [...near, ...this.drawers].filter((at, i, all) => found.has(at) && all.indexOf(at) === i).map((at) => [at, found.get(at)!]);
+  }
+  private left(id: string, from: string, to: string): void {
+    const was = homeOf(from);
+    if (was === homeOf(to) || !this.drawers.has(was)) return;
+    this.trail[id] = [...new Set([was, ...(this.trail[id] ?? [])])].slice(0, 20); this.factsChanged();
+  }
+  /** Keeps what the file holds now, before something else takes its place. `stamp` is the one it has at this moment, and `hash` what is in it, if that is known. */
+  private async keepVersion(d: Row, stamp: string, hash = this.known.get(d.id + stamp) || (d.stamp === stamp && d.hash) || ""): Promise<void> {
+    const told = !!hash;
+    if (this.unsure) this.early.add(d.id);
+    hash ||= await this.hashAt(d.path);
+    const dir = `versions/${d.id}`, at = homeOf(d.path), listed = await this.disk.notes.list(dir, at).catch(() => null), all = (listed ?? []).map((n) => n.name), names = all.filter((n) => readVersionName(n)).sort(byAge);
     const have = names.find((n) => readVersionName(n)!.hash === hash);
     if (have) {
       // Kept before. A crash in the middle could have left only a part of it, and then it is kept again.
-      const bytes = await this.disk.notes.read(`${dir}/${have}`);
+      const bytes = await this.disk.notes.read(`${dir}/${have}`, at).catch(() => null);
       if (bytes && (await sha256(bytes)) === hash) return;
-      await this.disk.notes.remove(`${dir}/${have}`);
+      await this.disk.notes.remove(`${dir}/${have}`, at);
     }
     const name = have ?? versionName(d.at, hash, d.by);
-    await this.disk.notes.copy(d.path, `${dir}/${name}`);
+    await this.disk.notes.copy(d.path, `${dir}/${name}`, at); this.drawers.add(at);
+    // Nothing was read just now, so somebody could have saved something else between the last look and the copy.
+    if (told && (await this.disk.stat(d.path))?.stamp !== stamp) { if (!have) await this.disk.notes.remove(`${dir}/${name}`, at); throw new Changed(); }
     // The first one stays for good: it is the file as it was before the wall touched it. The dates don't always say which that is.
-    if (!all.includes(FIRST)) await this.disk.notes.write(`${dir}/${FIRST}`, enc.encode(names[0] ?? name));
+    if (listed && !all.includes(FIRST)) await this.disk.notes.write(`${dir}/${FIRST}`, enc.encode(names[0] ?? name), at);
     if (names.length < 40) return;
-    const list = [...new Set([...names, name])].sort(byAge), first = dec.decode((await this.disk.notes.read(`${dir}/${FIRST}`)) ?? new Uint8Array()), keep = worthKeeping(list.map((n) => readVersionName(n)!.at), Date.now(), Math.max(0, list.indexOf(first)));
-    for (const [i, old] of list.entries()) if (!keep.has(i) && old !== name) await this.disk.notes.remove(`${dir}/${old}`);
+    const list = [...new Set([...names, name])].sort(byAge), first = dec.decode((await this.disk.notes.read(`${dir}/${FIRST}`, at).catch(() => null)) ?? new Uint8Array()), keep = worthKeeping(list.map((n) => readVersionName(n)!.at), Date.now(), Math.max(0, list.indexOf(first)));
+    for (const [i, old] of list.entries()) if (!keep.has(i) && old !== name) await this.disk.notes.remove(`${dir}/${old}`, at);
   }
 
   /** If it can't be written down, because the disk is full or busy, it is tried again. */
@@ -805,12 +1122,13 @@ export class Place {
     if (this.shut) return;
     if (this.saving) clearTimeout(this.saving);
     this.saving = null;
+    if (this.filling) return;
     const was = this.dirty, { docs, gone, groups, facts } = was;
     this.dirty = { docs: new Set(), gone: new Set(), groups: new Set(), facts: false };
     if (!docs.size && !gone.size && !groups.size && !facts) return;
     try {
       await this.keeper.save({
-        ...(facts ? { facts: { id: this.id, name: this.name, tombs: this.tombs, link: this.link, heard: this.heard, untold: this.untold, ...(this.depth === undefined || this.unshared.size || this.unsharedGroups ? {} : { depth: this.depth }) } } : {}),
+        ...(facts ? { facts: { id: this.id, name: this.name, tombs: this.tombs, link: this.link, heard: this.heard, as: this.deviceId, untold: this.untold, trail: this.trail, ...(this.unsure ? { unsure: this.unsure } : {}), ...(this.asks ? { asks: true } : { who: this.who }), ...(this.depth === undefined || this.unshared.size || this.unsharedGroups ? {} : { depth: this.depth }) } } : {}),
         docs: [...docs].map((id) => this.docs.get(id)).filter((d) => d !== undefined), gone: [...gone], groups: [...groups].map((id) => this.groups.get(id)!),
       });
     } catch (e) {
@@ -848,6 +1166,12 @@ const alikeOf = (d: Row): Pick<Spot, "rows" | "fit" | "min" | "shape"> => ({ row
 const soundSpot = ({ shape, ...s }: Spot): Spot => ({ ...s, ...shaped({ shape }) });
 const count = (m: Map<string, number>, k: string, by: number) => { const n = (m.get(k) ?? 0) + by; if (n > 0) m.set(k, n); else m.delete(k); };
 const addTo = (m: Map<string, Set<string>>, k: string, id: string) => { const s = m.get(k); if (s) s.add(id); else m.set(k, new Set([id])); };
+/** Lets everything else have its turn during long work. Most of the time there is nothing to wait for. */
+class Turns {
+  private since = performance.now();
+  get over(): boolean { return performance.now() - this.since > 10; }
+  async give(): Promise<void> { await new Promise((ok) => setTimeout(ok)); this.since = performance.now(); }
+}
 const takeFrom = (m: Map<string, Set<string>>, k: string, id: string) => { const s = m.get(k); s?.delete(id); if (s && !s.size) m.delete(k); };
 export const strip = ({ mtime: _m, key: _k, cloud: _c, lost: _l, refused: _r, ...d }: Row): Doc => d;
 export const message = (e: unknown) => (e instanceof Error ? e.message.replace(/^E[A-Z]+: /, "") : String(e));

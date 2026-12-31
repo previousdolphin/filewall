@@ -7,7 +7,7 @@ import { TAB } from "../../shared/shape.ts";
 import { contrast } from "../../shared/theme.ts";
 import { SET_EDGE } from "../../shared/things.ts";
 import type { Doc } from "../../shared/types.ts";
-import { blobOf, isPicture, sketch } from "../pages/marks.ts";
+import { blobOf, isPicture, sketch, sketchOf } from "../pages/marks.ts";
 import { bayOf, photo, photoNow, setOf, wantsFor } from "../pages/things.ts";
 import type { Wall } from "../wall.ts";
 import { looks } from "./look.ts";
@@ -102,18 +102,29 @@ export class FarView {
       const see = wall.l.bodies.filter((b) => { const r = wall.l.frame(b); return r.x <= view.x + view.w && r.x + r.w >= view.x && r.y <= view.y + view.h && r.y + r.h >= view.y; });
       for (const slip of [SLIP.page, SLIP.picture, SLIP.other]) { g.fillStyle = slip; for (const b of see) b.cols.forEach((q) => { if (this.tint(q) === slip) g.fillRect(x + b.x * UNIT * k + q.x * w, y + b.y * row, Math.max(0.7, q.wide * w - gap), Math.max(0.7, q.rows * row - gap)); }); }
     } else {
-      const slips = new Map<string, number[]>(), slip = (fill: string, sx: number, sy: number, sw: number, sh: number): void => { let q = slips.get(fill); if (!q) slips.set(fill, (q = [])); q.push(sx, sy, sw, sh); }, shown: { id: string; path: string; slot: Slot; sx: number; sy: number; h: number; rows: number; cut: string; plain: string; thing: string }[] = [];
+      const slips = new Map<string, number[]>(), slip = (fill: string, sx: number, sy: number, sw: number, sh: number): void => { let q = slips.get(fill); if (!q) slips.set(fill, (q = [])); q.push(sx, sy, sw, sh); }, shown: { id: string; path: string; slot: Slot; sx: number; sy: number; h: number; rows: number; cut: string; plain: string; thing: string }[] = [], leaves: { id: string; slot: Slot; sx: number; sy: number }[] = [];
       wall.l.inside(view, (id, wx, wy, rows, wide) => {
         const doc = wall.docs.get(id), sx = x + wx * k, sy = y + wy * k;
         if (!doc) return;
+        if (doc.shut) { g.strokeStyle = ink2.soft ?? ink2.hair; g.lineWidth = 1; g.strokeRect(sx + 1.5, sy + 1.5, Math.max(1, w - gap - 3), Math.max(1, rows * row - gap - 3)); return; }
         const kind = kindOf(doc.path), plain = kind === "card" || kind === "media" ? SLIP.other : kind === "image" ? SLIP.picture : SLIP.page;
-        // Spread out, the pages after the first are blank sheets from here.
-        if (wide > 1) { for (let i = 1, n = wall.pagesOf(id); i < n; i++) slip(plain, sx + (i % wide) * w, sy + Math.floor(i / wide) * 4 * row, w - gap, 4 * row - gap); rows = 4; }
+        // Spread out, the pages after the first are sketched once they have been drawn, and are blank sheets until then.
+        if (wide > 1) {
+          const drawn = w < 11 ? undefined : wall.stillFor(id)?.pages;
+          for (let i = 1, n = wall.pagesOf(id); i < n; i++) {
+            const px = sx + (i % wide) * w, py = sy + Math.floor(i / wide) * 4 * row, page = drawn?.[i], key = `${id}.${doc.stamp}#${i}`;
+            if (px > c.w + MARGIN || px + w < -MARGIN || py > c.h + MARGIN || py + 4 * row < -MARGIN) continue;
+            let s: Slot | null | undefined = page?.text ? tiles.get(key, this.tick) : undefined;
+            if (page?.text && !s) { if (!more && performance.now() - t0 < 9) { s = tiles.take(key, this.tick); if (s) this.fill(tiles.sheets[s.sheet]!, s, size, plain, sketchOf(page), "", key, true); } else more = true; }
+            if (s) leaves.push({ id, slot: s, sx: px, sy: py }); else slip(plain, px, py, w - gap, 4 * row - gap);
+          }
+          rows = 4;
+        }
         const h = rows * row - gap;
         if (w < 11) { slip(plain, sx, sy, w - gap, h); return; }
         const look = wall.lookOf(id), thing = wall.thingOf(doc), key = `${id}.${doc.stamp}${look?.look ? "+" : ""}${thing ? `~${thing}` : ""}`;
         let s: Slot | null | undefined = tiles.get(key, this.tick);
-        if (!s && (more || performance.now() - t0 < 9)) { s = tiles.take(key, this.tick); if (s && thing) this.stand(tiles.sheets[s.sheet]!, s, size, thing, doc, look?.look ?? "", key); else if (s) this.fill(tiles.sheets[s.sheet]!, s, size, plain, look?.look ?? "", extOf(doc.path), key); } else if (!s) more = true;
+        if (!s && !more && performance.now() - t0 < 9) { s = tiles.take(key, this.tick); if (s && thing) this.stand(tiles.sheets[s.sheet]!, s, size, thing, doc, look?.look ?? "", key); else if (s) this.fill(tiles.sheets[s.sheet]!, s, size, plain, look?.look ?? "", extOf(doc.path), key); } else if (!s) more = true;
         if (s) shown.push({ id, path: doc.path, slot: s, sx, sy, h, rows, plain, thing, cut: w > 15 ? wall.outlineOf(doc, wide * PAGE_W, rows * ROW) : "" }); else slip(plain, sx, sy, w - gap, h);
       });
       // Only now, when nothing on the sheets changes any more: a browser copies a whole sheet each time it is
@@ -128,6 +139,7 @@ export class FarView {
         round(sx, sy, w - gap, h);
         if (veil) g.globalAlpha = 0.22;
       }
+      for (const { id, slot, sx, sy } of leaves) { if (find?.lit(id) || spot?.ids.has(id)) g.globalAlpha = 1; g.drawImage(tiles.sheets[slot.sheet]!, slot.x, slot.y, size.w, size.h, sx, sy, w - gap, 4 * row - gap); round(sx, sy, w - gap, 4 * row - gap); if (veil) g.globalAlpha = 0.22; }
       for (const [fill, q] of slips) { g.fillStyle = fill; for (let i = 0; i < q.length; i += 4) { g.fillRect(q[i]!, q[i + 1]!, q[i + 2]!, q[i + 3]!); if (edge) round(q[i]!, q[i + 1]!, q[i + 2]!, q[i + 3]!); } }
     }
     g.globalAlpha = 1;
@@ -152,8 +164,8 @@ export class FarView {
     }
     if (find?.now) this.ring(find.now.id, ink2.hot, 3);
     if (wall.sel.size && wall.sel.size < 3000) for (const id of wall.sel) this.ring(id, ink2.act, 2.5);
-    this.cost = Math.max(this.cost * 0.8, performance.now() - t0);
-    if (more) this.soon();
+    // Making pictures is spread over several drawings, and says nothing about what a drawing costs.
+    if (more) this.soon(); else this.cost = Math.max(this.cost * 0.8, performance.now() - t0);
   }
   private paths = new Map<string, Path2D>();
   private path(cut: string): Path2D { let p = this.paths.get(cut); if (!p) { if (this.paths.size > 4000) this.paths.clear(); this.paths.set(cut, (p = new Path2D(cut))); } return p; }
@@ -230,7 +242,7 @@ export class FarView {
     if (r) { this.g.strokeStyle = colour; this.g.lineWidth = line; this.g.strokeRect(x + r.x * k - 0.5, y + r.y * k - 0.5, r.w * k, r.h * k); }
   }
 
-  private fill(on: OffscreenCanvas, s: Slot, size: (typeof SIZES)[number], plain: string, look: string, ext: string, key: string): void {
+  private fill(on: OffscreenCanvas, s: Slot, size: (typeof SIZES)[number], plain: string, look: string, ext: string, key: string, bare = false): void {
     const g = on.getContext("2d")!;
     g.fillStyle = look && isPicture(look) ? "#fff" : plain; g.fillRect(s.x, s.y, size.w, size.h);
     if (look && isPicture(look)) {
@@ -243,7 +255,7 @@ export class FarView {
     }
     // The strip with the title, and then the page.
     const strip = (size.h * 40) / 1096;
-    if (plain === SLIP.page) { g.fillStyle = looks.colours.printSoft; g.fillRect(s.x + size.w * 0.03, s.y + strip * 0.35, size.w * 0.42, Math.max(0.6, strip * 0.4)); }
+    if (plain === SLIP.page && !bare) { g.fillStyle = looks.colours.printSoft; g.fillRect(s.x + size.w * 0.03, s.y + strip * 0.35, size.w * 0.42, Math.max(0.6, strip * 0.4)); }
     if (look) sketch(g, look, s.x, s.y + strip, size.w, size.h - strip);
     else if (size.w > 40 && plain !== SLIP.page) { g.fillStyle = looks.colours.print; g.font = `600 ${size.w * 0.2}px ${looks.font}`; g.fillText(ext.slice(0, 5), s.x + size.w * 0.08, s.y + size.h * 0.2); }
   }

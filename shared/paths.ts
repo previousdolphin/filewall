@@ -18,6 +18,7 @@ add("epub", "epub");
 add("doc", "doc");
 add("play", "fdx");
 add("mail", "eml msg");
+add("view", "wall");
 add("media", "mp4 m4v mov webm mp3 m4a aac wav ogg oga flac opus");
 
 /** Asked for every file, often, so it looks from the end and stops. */
@@ -25,6 +26,13 @@ export const extOf = (path: string): string => { const n = path.lastIndexOf(".")
 export const kindOf = (path: string): Kind => KINDS.get(extOf(path)) ?? "card";
 /** Prose is written in place. Code and data are shown, so that nobody breaks a program by leaning on a key. */
 export const canEdit = (path: string): boolean => /\.(docx|md|markdown|mdown|mkd|txt|text|fountain|spmd|org|rst|adoc|tex)$/i.test(path);
+
+/** Files that are read, looked at or listened to. */
+const HARMLESS = new Set(list("docx docm dotx doc rtf rtfd odt ott fodt pages md markdown mdown mkd txt text log json jsonl yaml yml toml csv tsv tex bib rst adoc org fountain spmd srt vtt fdx scriv scrivx pdf epub mobi azw3 xlsx xlsm xltx xls xlt ods fods ots numbers pptx pptm ppsx potx ppt pps pot odp fodp otp key odg fodg otg vsdx eml msg ics vcf gdoc gsheet gslides gdraw gform png jpg jpeg jfif gif webp avif bmp ico heic heif tif tiff dng cr2 cr3 nef arw raf psd ai indd sketch afdesign afphoto afpub mp4 m4v mov webm mkv avi wmv mp3 m4a aac wav ogg oga flac opus aif aiff wma")), PAGES = new Set(["html", "htm", "xhtml", "svg"]);
+/** What happens if another program is asked to open this. Anything that isn't known could be a program itself, and who knows who put it in a folder that several people use. A page can run scripts, so one that was only just fetched counts as well; `here` is for files that are on this computer anyway. */
+export const mayOpen = (path: string, here = false): "yes" | "program" => (HARMLESS.has(extOf(path)) || (here && PAGES.has(extOf(path))) ? "yes" : "program");
+/** Why somebody is asked, or why it isn't done. */
+export const couldBe = (path: string): string => `${extOf(path) ? `a file that ends in .${extOf(path)}` : "a file without an ending"} could be a program`;
 
 /** Documents that live on a web site. The file on the disk only says where they are. */
 const ONLINE: Record<string, readonly [what: string, at?: string]> = { gdoc: ["Google Doc", "document"], gsheet: ["Google Sheet", "spreadsheets"], gslides: ["Google Slides", "presentation"], gdraw: ["Google Drawing", "drawings"], gform: ["Google Form", "forms"], gmap: ["Google Map"], gsite: ["Google Site"], gjam: ["Google Jamboard"], gscript: ["Google Script"], url: ["Web page"], webloc: ["Web page"] };
@@ -60,7 +68,7 @@ export const staysIn = (path: unknown): path is string => typeof path === "strin
 /** The same for a path that came from somewhere else. Windows would read a backslash as a way into another folder. */
 export const isPath = (path: unknown): path is string => staysIn(path) && !path.includes("\\");
 /** Names of documents and groups. They become names of files, so nothing in them may lead anywhere. */
-export const isId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id);
+export const isId = (id: unknown): id is string => typeof id === "string" && /^(?!__)[A-Za-z0-9_-]{1,64}$/.test(id);
 
 /**
  * A path that can only ever land inside the wall's folder, whatever the other side sent. Folders that are

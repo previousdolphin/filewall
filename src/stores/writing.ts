@@ -1,6 +1,6 @@
 // Saves what is being written, soon after each change, one save at a time.
-import { sha256 } from "../../shared/disk.ts";
-import { baseOf } from "../../shared/paths.ts";
+import { refusal, sha256 } from "../../shared/disk.ts";
+import { baseOf, dirOf, extOf, join, titleOf } from "../../shared/paths.ts";
 import type { Doc } from "../../shared/types.ts";
 import type { Draft, Drafts } from "./drafts.ts";
 import type { Store } from "./store.ts";
@@ -39,6 +39,8 @@ export class Writing {
   private since = 0;
   private path = "";
   private ended = false;
+  /** This person can only read the document. What they wrote is kept as a draft, and can become a file of its own. */
+  private shut = false;
   constructor(wall: Desk, sheet: { key: number; id: string }, take: () => Promise<Uint8Array>, settle: () => void, pace = { rest: 900, most: 15_000, again: 5000 }) { this.wall = wall; this.sheet = sheet; this.take = take; this.settle = settle; this.pace = pace; }
 
   /** Everything typed is in its document. */
@@ -61,6 +63,7 @@ export class Writing {
     this.settle();
     clearTimeout(this.timer);
     while (this.busy) await this.busy;
+    if (this.dirty && this.shut) { await this.draft().catch(() => {}); return; }
     if (this.dirty) await (this.busy = this.put().finally(() => { this.busy = null; }));
   };
   private async draft(): Promise<Uint8Array> {
@@ -91,11 +94,30 @@ export class Writing {
       if (!this.dirty) this.since = performance.now();
       this.dirty = true;
       wall.setSaving("failed");
+      if (refusal(e)) {
+        // Asking again and again wouldn't change that.
+        this.shut = true;
+        wall.say(`You can’t change ${baseOf(this.path)}, so what you wrote isn’t in it. Your words are still here.`, "warn", { label: "Save as a new file", run: () => void this.asNew() });
+        return;
+      }
       if (this.ended) return;
       wall.say(`Not saved yet: ${said(e)} Your words are still here, and the wall keeps trying.`, "warn");
       clearTimeout(this.timer);
       this.timer = setTimeout(() => void this.save(), this.pace.again);
     }
+  }
+
+  /** What was written goes into a file of its own, and the writing goes on in there. */
+  async asNew(): Promise<void> {
+    const { wall, sheet } = this, was = sheet.id;
+    try {
+      const bytes = await this.draft(), d = await beside(wall, this.path, bytes, wall.docs.get(was)?.part);
+      await wall.arrived(d.id);
+      if (!this.ended) wall.follow(sheet.key, d.id);
+      sheet.id = d.id; this.path = d.path; this.base = d.stamp; this.last = bytes; this.shut = this.dirty = false;
+      await or(wall.drafts.drop(was), 3000);
+      wall.setSaving("saved"); wall.say(`Your words are in ${baseOf(d.path)} now.`);
+    } catch (e) { wall.say(`That didn’t work either: ${said(e)} What you wrote is still kept.`, "warn", { label: "Try again", run: () => void this.asNew() }); }
   }
 
   /** Reads the document. Null if someone has begun to write in the meantime: what they see must not be swapped under their hands, and the next save finds out that the file has changed. */
@@ -111,6 +133,12 @@ export class Writing {
   begin(): void { this.ended = false; }
   /** The editor is about to go. What isn't saved gets one more try, and stays as a draft if that fails. */
   end(): void { this.ended = true; clearTimeout(this.timer); if (this.dirty) void this.save(); }
+}
+
+/** A file with what somebody wrote in a document that they can only read. It lies next to it, or at the top of the storage if nothing can be added there. */
+async function beside(wall: Desk, path: string, bytes: Uint8Array, part?: string): Promise<Doc> {
+  const name = `${titleOf(path)}, my version${extOf(path) ? `.${extOf(path)}` : ""}`;
+  try { return await wall.store.create(join(dirOf(path), name), bytes, null, part); } catch (e) { if (!refusal(e) || !dirOf(path)) throw e; return wall.store.create(name, bytes, null, part); }
 }
 
 /** What an editor should hold: the text of the document when it has just been read, and otherwise what is in it already. */
@@ -136,11 +164,14 @@ async function putBack(wall: Desk, left: Draft[]): Promise<void> {
   let why = "";
   for (const d of left) {
     try {
-      if (wall.docs.has(d.id)) { if ((await wall.store.write(d.id, d.bytes, d.base)).copied) copied++; }
+      if (wall.docs.has(d.id)) {
+        try { if ((await wall.store.write(d.id, d.bytes, d.base)).copied) copied++; }
+        catch (e) { if (!refusal(e)) throw e; await beside(wall, d.path, d.bytes, wall.docs.get(d.id)!.part); copied++; }
+      }
       else await wall.store.create(d.path || "Recovered.txt", d.bytes, null);
       await wall.drafts.drop(d.id).catch(() => {});
     } catch (e) { failed.push(d); why = said(e); }
   }
   if (failed.length) wall.say(`That didn't work: ${why} What you wrote is still kept.`, "warn", { label: "Try again", run: () => void putBack(wall, failed) });
-  else wall.say(copied ? "What you wrote is back. The file had changed since then, so it hangs next to it as a document of its own." : "What you wrote is back.");
+  else wall.say(copied ? "What you wrote is back, as a document of its own next to the other one. That had changed since then, or it can’t be changed by you." : "What you wrote is back.");
 }
