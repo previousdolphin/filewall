@@ -18,7 +18,7 @@ On Cloudflare, small walls fit into what is free. Its file storage, R2, includes
 There is no finished image to download, so every way starts with the source:
 
 ```sh
-git clone https://github.com/filewall-app/filewall
+git clone https://github.com/previousdolphin/filewall
 cd filewall
 ```
 

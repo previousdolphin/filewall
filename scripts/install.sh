@@ -4,7 +4,7 @@
 set -eu
 
 version="0.3.0"
-from="${FILEWALL_FROM:-https://github.com/filewall-app/filewall/releases/download/v$version}"
+from="${FILEWALL_FROM:-https://github.com/previousdolphin/filewall/releases/download/v$version}"
 
 # Everything is one function, so that a download that breaks off in the middle does nothing at all.
 main() {

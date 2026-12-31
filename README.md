@@ -14,10 +14,10 @@ On a Mac with macOS 13 or newer, or on Linux:
 
     curl -fsSL https://filewall.placeright.now/install.sh | sh
 
-For Windows, take the zip from the [releases](https://github.com/filewall-app/filewall/releases/latest). From the source, with
+For Windows, take the zip from the [releases](https://github.com/previousdolphin/filewall/releases/latest). From the source, with
 [Node.js](https://nodejs.org) 22.18 or newer:
 
-    git clone https://github.com/filewall-app/filewall
+    git clone https://github.com/previousdolphin/filewall
     cd filewall
     npm install
     npm run desktop

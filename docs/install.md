@@ -30,7 +30,7 @@ curl -fsSL https://filewall.placeright.now/install.sh | FILEWALL_TO="$HOME/Apps"
 
 ## Download it by hand
 
-On Windows this is the way to install it. All packages are on the [release page](https://github.com/filewall-app/filewall/releases/latest).
+On Windows this is the way to install it. All packages are on the [release page](https://github.com/previousdolphin/filewall/releases/latest).
 
 | Computer | File | Size |
 | --- | --- | --- |
@@ -76,7 +76,7 @@ On Windows:
 
 ## Update to a new version
 
-FileWall doesn't look for updates. New versions are on the [release page](https://github.com/filewall-app/filewall/releases).
+FileWall doesn't look for updates. New versions are on the [release page](https://github.com/previousdolphin/filewall/releases).
 
 1. Close FileWall.
 2. Run the install line again. If you installed by hand, download the new package and put it in the place of the old one.
@@ -88,7 +88,7 @@ Your walls and settings stay, because they aren't stored in the app.
 You need Git and [Node.js](https://nodejs.org) 22.18 or newer.
 
 ```sh
-git clone https://github.com/filewall-app/filewall
+git clone https://github.com/previousdolphin/filewall
 cd filewall
 npm install
 npm run desktop
