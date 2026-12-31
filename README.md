@@ -33,7 +33,8 @@ The first screen lists what it finds on your computer. Tick as many as you like;
 | Nextcloud, Synology, or any other WebDAV server | **A server**, with your name and an app password |
 
 - Files stay where they are and keep being the real thing. There is no import. What changes there, in any program, changes on the wall.
-- The wall keeps its layout and earlier versions in a hidden `.wall` folder in each storage, so every computer that opens it sees the same wall.
+- The wall keeps its layout, earlier versions and open suggestions in a hidden `.wall` folder in each storage, so every computer that opens it sees the same wall.
+- When an agent has to ask first, what it wants to change waits under **Suggestions** until you accept it or turn it down. The file stays as it is until then.
 - On a Mac, iCloud Drive includes what Finder shows in it: the folders of Pages, Obsidian and other apps, and Desktop and Documents if you keep those in iCloud.
 - Files that are only in the cloud are listed, and fetched when you open them.
 - Google Docs are only links in a Google Drive folder. To have their pages, open Google Drive in the browser, download the folder, and add what you get. Google turns everything into Word, Excel and PowerPoint files on the way.
@@ -84,7 +85,7 @@ A look or a setup is one small text file. Share it, change it by hand, or ask an
 
 FileWall has a door for agents that speak MCP, such as Claude. It is off until you turn it on in the app. You choose what an
 agent may do: only look, ask before each change, or change files. It can search, read, write, arrange windows and change how
-the wall looks. It can't delete a file, leave the folders on the wall or see hidden files. Everything it does is listed, and can be undone.
+the wall looks. It can't delete a file, leave the folders on the wall or see hidden files. Every change it makes is listed, and changes to files can be undone.
 
 ## Turn on the cloud
 

@@ -5,7 +5,7 @@ const KINDS = new Map<string, Kind>();
 const add = (kind: Kind, exts: string) => { for (const e of list(exts)) KINDS.set(e, kind); };
 add("docx", "docx docm dotx");
 add("md", "md markdown mdown mkd textbundle textpack");
-add("txt", "txt text log json jsonl yaml yml toml ini conf cfg env xml css scss less js mjs cjs jsx ts tsx py rb php java kt kts c h cc cpp hpp cs go rs swift m mm r pl lua sh bash zsh fish bat ps1 sql graphql gradle tex bib sty rst adoc org fountain spmd srt vtt ics vcf diff patch properties vue svelte astro");
+add("txt", "txt text log json jsonl yaml yml toml ini conf cfg env xml css scss less js mjs cjs jsx ts tsx py rb php java kt kts c h cc cpp hpp cs go rs swift m mm r pl lua sh bash zsh fish bat ps1 sql graphql gradle tex bib sty rst adoc org fountain spmd srt vtt ics vcf diff patch properties vue svelte astro blood");
 add("pdf", "pdf");
 add("html", "html htm xhtml");
 add("image", "png jpg jpeg jfif gif webp avif bmp ico svg heic heif tif tiff");

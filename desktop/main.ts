@@ -18,7 +18,7 @@ import { type Allowed, Agents } from "./agents.ts";
 import { bridge } from "./bridge.ts";
 import { connectTo, ways } from "./connect.ts";
 import { LocalDisk } from "./disk.ts";
-import { glimpse } from "./glimpse.ts";
+import { glimpse, stopGlimpses } from "./glimpse.ts";
 import { spots } from "./found.ts";
 import { HandOff } from "./handoff.ts";
 import { mayLeave } from "./leave.ts";
@@ -84,7 +84,7 @@ function askWindow(what: string, by: string, data: unknown, ms = 15_000): Promis
 }
 function startAgents(): void {
   agents = new Agents({
-    data: app.getPath("userData"), hub: () => now?.hub ?? null, find: (q) => now?.find(q) ?? [], ask: askWindow, changed: () => send({ type: "agents" }), did: (by, say, n, can) => send({ type: "did", by, say, n, can }),
+    data: app.getPath("userData"), hub: () => now?.hub ?? null, proposals: () => now?.proposals ?? null, find: (q) => now?.find(q) ?? [], ask: askWindow, changed: () => send({ type: "agents" }), did: (by, say, n, can) => send({ type: "did", by, say, n, can }),
     words: (id) => { for (const o of now?.open.values() ?? []) if (o.place.docs.has(id)) return o.keeper.skimOf(id)?.text; return undefined; },
     word: (bytes) => { words ??= new WebAssembly.Module(readFileSync(path.join(import.meta.dirname, "read.wasm"))); return readWord(words, bytes); },
   }, settings.agents);
@@ -269,6 +269,9 @@ const calls: Record<string, (...a: never[]) => unknown> = {
   setAgents: async (to: Partial<Allowed>) => { await agents!.set(to); settings.agents = agents!.allowed; await remember(); },
   connectAgent: (which: string) => connectTo(String(which), program),
   undoAgent: (n: number) => agents!.undo(Number(n)),
+  suggestions: () => ({ list: now?.proposals.list() ?? [], late: now?.proposals.late() ?? 0 }),
+  suggestion: (id: string) => now!.proposals.show(String(id)),
+  answerSuggestion: (id: string, yes: boolean, which?: number[], sure?: boolean) => agents!.answer(String(id), yes === true, Array.isArray(which) ? which.map(Number) : undefined, sure === true),
   answered: (ask: number, value: unknown, wrong?: string) => { const a = asks.get(ask); if (wrong) a?.no(new Error(String(wrong))); else a?.ok(value); },
   flushed: (saved: boolean) => { flushed?.(saved === true); },
   tone: (board: string, dark: boolean) => { if (!/^#[0-9a-f]{6}$/.test(board)) return; const was = settings.tone; settings.tone = { board, dark: !!dark }; win?.setBackgroundColor(board); if (was?.board !== board || was.dark !== !!dark) void remember(); },
@@ -390,5 +393,5 @@ else {
     menu();
     makeWindow();
   });
-  app.on("will-quit", () => agents?.stop());
+  app.on("will-quit", () => { agents?.stop(); stopGlimpses(); });
 }

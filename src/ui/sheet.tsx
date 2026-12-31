@@ -19,7 +19,8 @@ const Word = lazy(loadWord);
 export function Sheets({ wall, bar }: { wall: Wall; bar: HTMLElement | null }) {
   // A document can be deleted elsewhere while it is open. What is being written here still has to be saved.
   const known = useRef(new Map<string, Doc>());
-  useEffect(() => { const t = setTimeout(() => void loadWord(), 1500); return () => clearTimeout(t); }, []);
+  // Fetched ahead of time only where there are Word files. It is the largest part by far, and not every wall has any.
+  useEffect(() => { const t = setTimeout(() => { for (const d of wall.docs.values()) if (kindOf(d.path) === "docx") { void loadWord(); break; } }, 1500); return () => clearTimeout(t); }, [wall]);
   return wall.sheets.map((s) => {
     const doc = wall.docs.get(s.id) ?? known.current.get(s.id);
     if (!doc) return null;

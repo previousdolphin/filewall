@@ -42,7 +42,7 @@ export class PickedDisk implements Disk {
   }
   watch(changed: (dirs: string[] | null) => void): () => void {
     if (typeof FileSystemObserver !== "function") throw new Error("This browser can't watch folders.");
-    const o = new FileSystemObserver((records) => { const dirs = records.map((r) => r.relativePathComponents).filter((p) => !(p[0] === DRAWER && p[1] !== "layout")); if (records.some((r) => r.type === "errored" || r.type === "unknown")) changed(null); else if (dirs.length) changed(dirs.map((p) => (p[0] === DRAWER ? DRAWER : p.slice(0, -1).join("/")))); });
+    const o = new FileSystemObserver((records) => { const dirs = records.map((r) => r.relativePathComponents).filter((p) => !(p[0] === DRAWER && p[1] !== "layout" && p[1] !== "proposals")); if (records.some((r) => r.type === "errored" || r.type === "unknown")) changed(null); else if (dirs.length) changed(dirs.map((p) => (p[0] === DRAWER ? DRAWER : p.slice(0, -1).join("/")))); });
     void o.observe(this.root, { recursive: true }).catch(() => {});
     return () => o.disconnect();
   }

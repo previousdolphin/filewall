@@ -2,6 +2,11 @@
 import { type Mark, readMarks, SKETCH_H, SKETCH_W } from "../../shared/sketch.ts";
 
 export const isPicture = (look: string) => look.startsWith("data:");
+/** A picture that is written out in its address. Not every page may fetch those, so it is read by hand. */
+export async function blobOf(look: string): Promise<Blob> {
+  const m = /^data:([^;,]*);base64,/.exec(look);
+  return m ? new Blob([Uint8Array.from(atob(look.slice(m[0].length)), (c) => c.charCodeAt(0))], { type: m[1]! }) : (await fetch(look)).blob();
+}
 const shade = (tone: number) => `rgb(${tone} ${Math.min(255, tone + 6)} ${Math.min(255, tone + 9)})`;
 
 /** Draws one onto a canvas, filling the given box. */

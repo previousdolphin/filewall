@@ -1,5 +1,6 @@
 // Previews made by the computer. One that never comes must not hold up the others, or the app.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import test from "node:test";
@@ -17,4 +18,9 @@ test("a kind that never answers is given up on, and other failures aren't held a
 });
 test("the Mac's own Quick Look draws a Word file", { skip: process.platform !== "darwin" && "only on a Mac" }, async () => {
   const png = await glimpse(new URL("../sample/Outline.docx", import.meta.url).pathname, 480); assert.ok(png); assert.equal(png.subarray(1, 4).toString(), "PNG");
+});
+test("a preview that hangs doesn't outlive FileWall", { skip: process.platform === "win32" && "there is no sleep to try it with" }, () => {
+  const from = new URL("../desktop/glimpse.ts", import.meta.url).href, long = `99.${process.pid}`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", `const { inTime } = await import(${JSON.stringify(from)}); inTime("/bin/sleep", ["${long}"], 60_000).catch(() => {}); setTimeout(() => process.exit(0), 200);`]);
+  assert.equal(r.status, 0, String(r.stderr)); assert.doesNotMatch(String(spawnSync("ps", ["-axo", "command"]).stdout), new RegExp(`sleep ${long.replace(".", "\\.")}`));
 });

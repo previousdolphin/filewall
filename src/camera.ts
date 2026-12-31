@@ -45,10 +45,11 @@ export class Camera {
   /** The part of the wall that is on screen. */
   seen(): Rect { const { x, y, k } = this.cam; return { x: -x / k, y: -y / k, w: this.w / k, h: this.h / k }; }
 
-  fit(r: Rect, o: { pad?: number; max?: number } = {}): Cam {
-    const pad = o.pad ?? 36, room = this.w - this.side, w = Math.max(50, room - pad * 2), h = Math.max(50, this.h - this.top - pad * 2);
+  /** `over` is room for what stands above it, like the names of areas. */
+  fit(r: Rect, o: { pad?: number; max?: number; over?: number } = {}): Cam {
+    const pad = o.pad ?? 36, top = this.top + (o.over ?? 0), room = this.w - this.side, w = Math.max(50, room - pad * 2), h = Math.max(50, this.h - top - pad * 2);
     const k = Math.min(w / r.w, h / r.h, o.max ?? 1.4);
-    return { k, x: (room - r.w * k) / 2 - r.x * k, y: this.top + (this.h - this.top - r.h * k) / 2 - r.y * k };
+    return { k, x: (room - r.w * k) / 2 - r.x * k, y: top + (this.h - top - r.h * k) / 2 - r.y * k };
   }
 
   /** Pulls back and swoops, so you always see where you came from. */

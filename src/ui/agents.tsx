@@ -6,13 +6,13 @@ import type { DesktopStore } from "../stores/desktop.ts";
 import type { Wall } from "../wall.ts";
 import { ago } from "./when.ts";
 
-const LEVELS = [["Only look", "They can read and search what is on the wall, and show you a look."], ["Ask me first", "They can suggest changes. You see each one and say yes or no."], ["Change files", "They can write, move and rename without asking."]] as const;
+const LEVELS = [["Only look", "They can read and search what is on the wall, and show you a look."], ["Ask me first", "They can suggest changes. You see each one and say yes or no, now or later."], ["Change files", "They can write, move and rename without asking."]] as const;
 
 export function AgentsPanel({ wall }: { wall: Wall }) {
   const desk = (wall.store as DesktopStore).bridge, [a, setA] = useState<(AgentsNow & { ways: Way[] }) | null>(null), [way, setWay] = useState("claude"), [busy, setBusy] = useState(false);
   useEffect(() => {
     let on = true;
-    const get = () => void desk.call("agents").then((v) => { if (on) setA(v as typeof a); }, (e) => wall.say(String(e), "warn")), off = desk.on((e) => { if (e.type === "agents" || e.type === "wall") get(); });
+    const get = () => void desk.call("agents").then((v) => { if (on) setA(v as typeof a); }, (e) => wall.say(e instanceof Error ? e.message : String(e), "warn")), off = desk.on((e) => { if (e.type === "agents" || e.type === "wall") get(); });
     get();
     return () => { on = false; off(); };
   }, [desk, wall]);
@@ -43,6 +43,7 @@ export function AgentsPanel({ wall }: { wall: Wall }) {
           </fieldset>
         </section>
       </>}
+      {wall.suggested.length > 0 && <section><h3>Waiting for you</h3><p>{wall.suggested.length === 1 ? "One change is suggested." : `${wall.suggested.length} changes are suggested.`}</p><div className="row"><button type="button" className="main" onClick={() => { wall.panel = { kind: "suggestions" }; wall.bump(); }}>Look at {wall.suggested.length === 1 ? "it" : "them"}</button></div></section>}
       {(a.on || a.log.length > 0) && <section>
         <h3>What they did</h3>
         {a.log.length ? <ol className="log">{a.log.map((e) => <li key={e.n}><span>{e.say}<small>{e.by}, {ago(e.at).replace(/^(Today|Yesterday)/, (s) => s.toLowerCase())}{e.undone ? ", undone" : ""}</small></span>{e.can && <button type="button" className="link" disabled={busy} aria-label={`Undo: ${e.say}`} onClick={() => say(desk.call("undoAgent", e.n))}>Undo</button>}</li>)}</ol> : <p>Nothing yet. Every change is listed here, and you can take it back.</p>}

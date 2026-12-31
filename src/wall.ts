@@ -1,4 +1,5 @@
 // The wall's state and everything you can do to it. The components only draw this and call it.
+import type { Listed } from "../shared/proposals.ts";
 import { said, saidOf } from "../shared/rules.ts";
 import { useSyncExternalStore } from "react";
 import { applyDrop, type Body, CELL_H, type Drop, dropAt, inRows, Lattice, PAGE_W, type Patch, type Rect, ROW, ROWS_PER_PAGE, STRIP, UNIT } from "../shared/lattice.ts";
@@ -50,6 +51,7 @@ export interface Notice { id: number; text: string; tone: "calm" | "warn"; act?:
 export interface Menu { x: number; y: number; ids: string[]; group?: string }
 
 const COUNTS = "wall-page-counts";
+const ONLY_LOOKING = "This is only a way of looking. To move things, go back to your own arrangement.";
 
 /** Stops the last wall from listening once another one is open. */
 let heard: (() => void) | null = null;
@@ -77,7 +79,7 @@ export class Wall {
   reading: string | null = null;
   saving: Saving = "saved";
   menu: Menu | null = null;
-  panel: { kind: "versions"; id: string } | { kind: "sync" } | { kind: "storage" } | { kind: "help" } | { kind: "look" } | { kind: "agents" } | { kind: "shape" } | { kind: "insights" } | { kind: "area"; id: string } | null = null;
+  panel: { kind: "versions"; id: string } | { kind: "sync" } | { kind: "storage" } | { kind: "help" } | { kind: "look" } | { kind: "agents" } | { kind: "suggestions" } | { kind: "shape" } | { kind: "insights" } | { kind: "area"; id: string } | null = null;
   /** Documents that are lit up, while the rest steps back. */
   spot: Picked | null = null;
   /** Something to look for that wasn't typed. The box picks it up. */
@@ -126,6 +128,7 @@ export class Wall {
     this.store = store; this.id = info.id;
     heard?.();
     heard = store.on((e) => this.hear(e));
+    void this.askSuggested();
     store.leaving = () => this.flush();
     onStill((key) => this.drawn(key));
     setUrgency((id) => {
@@ -180,7 +183,7 @@ export class Wall {
 
   /** The first look: everything. On a phone held upright that would be a thin strip, so there it starts at the left with the wall as high as the screen. */
   private start(): Cam {
-    const c = this.camera, b = this.l.bounds, all = c.fit(b, { pad: c.w < 700 ? 16 : 44, max: 1 }), k = Math.min((c.h - c.top - 90) / b.h, c.w / PAGE_W / 1.15);
+    const c = this.camera, b = this.l.bounds, all = c.fit(b, { pad: c.w < 700 ? 16 : 44, over: c.w < 700 ? 18 : 0, max: 1 }), k = Math.min((c.h - c.top - 90) / b.h, c.w / PAGE_W / 1.15);
     return c.w < 700 && k > all.k * 1.4 ? { k, x: 14 - b.x * k, y: c.top + (c.h - c.top - b.h * k) / 2 + 12 - b.y * k } : all;
   }
   /** Called once the window is up: go back to where you were last time, or show everything. */
@@ -201,7 +204,7 @@ export class Wall {
   command(name: string, add: () => void): void {
     const ids = [...this.sel], run: Record<string, () => void> = {
       new: () => void this.newDocument(), add, find: () => this.askFind(), undo: () => (this.open ? this.open.history?.("undo") : this.undo()), redo: () => (this.open ? this.open.history?.("redo") : this.redo()), whole: () => this.whole(), actual: () => this.actualSize(), in: () => this.step(1), out: () => this.step(-1),
-      area: () => { this.areaMode = true; }, storage: () => { this.panel = { kind: "storage" }; }, group: () => this.group(ids), cloud: () => { this.panel = { kind: "sync" }; }, help: () => { this.panel = { kind: "help" }; }, look: () => { this.panel = { kind: "look" }; }, agents: () => { this.panel = { kind: "agents" }; },
+      area: () => { this.areaMode = true; }, storage: () => { this.panel = { kind: "storage" }; }, group: () => this.group(ids), cloud: () => { this.panel = { kind: "sync" }; }, help: () => { this.panel = { kind: "help" }; }, look: () => { this.panel = { kind: "look" }; }, agents: () => { this.panel = { kind: "agents" }; }, suggestions: () => { this.panel = { kind: "suggestions" }; },
       flush: () => void this.flush().catch(() => false).then((ok) => (this.store as DesktopStore).bridge.call("flushed", ok)),
     };
     run[name]?.();
@@ -214,7 +217,9 @@ export class Wall {
       try { void bridge.call("answered", e.ask, this.forAgent(e.what, e.data)); } catch (x) { void bridge.call("answered", e.ask, null, x instanceof Error ? x.message : String(x)); }
       return;
     }
+    if (e.type === "ask" && e.what === "save") { void this.flush().catch(() => false).then((ok) => (this.store as DesktopStore).bridge.call("answered", e.ask, ok)); return; }
     if (e.type === "did") { this.say(`${e.by}: ${e.say}`, "calm", e.can ? { label: "Undo", run: () => void (this.store as DesktopStore).bridge.call("undoAgent", e.n).then((t) => this.say(String(t)), (x) => this.say(x instanceof Error ? x.message : String(x), "warn")) } : /^(Put|Changed)/.test(e.say) ? { label: "Undo", run: () => this.undo() } : undefined); return; }
+    if (e.type === "suggestions" || e.type === "parts") void this.askSuggested();
     if (e.type === "rows" || e.type === "parts") this.changed();
     if (e.type === "rows") {
       const fresh = new Set<string>();
@@ -239,6 +244,18 @@ export class Wall {
     } else if (e.type === "read") { for (const id of e.ids) this.asked.delete(id); if (this.find) this.lookSoon(true); if (e.ids.length) this.later(); }
     else if (e.type === "sync") { this.syncs.set(e.part ?? "", e.sync); this.later(); }
     else if (e.type === "notice") this.say(e.text, e.tone);
+  }
+
+  /** Changes that somebody suggested and nobody has answered yet. */
+  suggested: Listed[] = [];
+  /** How many more a sync service has announced and not brought yet. */
+  late = 0;
+  private async askSuggested(): Promise<void> {
+    if (this.store.kind !== "desktop") return;
+    // Only the desktop app keeps suggestions so far.
+    const all = (await (this.store as DesktopStore).bridge.call("suggestions").catch(() => null)) as { list: Listed[]; late: number } | null;
+    this.suggested = all?.list ?? []; this.late = all?.late ?? 0;
+    this.bump();
   }
 
   /** A new document's row travels separately from the answer that names it, and can arrive a moment later. */
@@ -369,13 +386,15 @@ export class Wall {
     this.camera.stop();
     // Your own arrangement comes back where you left it.
     this.camera.set(this.viewed || !this.cameFrom ? this.start() : this.cameFrom);
-    if (!this.viewed) this.cameFrom = null;
+    if (!this.viewed) { this.cameFrom = null; this.notices = this.notices.filter((n) => n.text !== ONLY_LOOKING); }
     if (this.find) this.look(this.find.q);
     this.ask(); this.bump();
   }
+  /** The page that is open can be written in, now or as soon as its editor is there. */
+  writable(): boolean { const d = this.open && this.docs.get(this.open.id); return !!d && editable(d); }
   /** Moving things around only makes sense in your own arrangement. */
   onlyLooking(): boolean {
-    if (this.viewed) this.say("This is only a way of looking. To move things, go back to your own arrangement.", "calm", { label: "Go back", run: () => this.setView({ by: "folder", only: null, pick: null }) });
+    if (this.viewed) this.say(ONLY_LOOKING, "calm", { label: "Go back", run: () => this.setView({ by: "folder", only: null, pick: null }) });
     return this.viewed;
   }
 
@@ -562,6 +581,7 @@ export class Wall {
 
   /** What an agent may ask of the window. The desktop app has checked by then that it is allowed. */
   forAgent(what: string, data: unknown): unknown {
+    if (this.viewed && ["dress", "shape", "puzzle", "group"].includes(what)) throw new Error("The person is looking at the wall another way right now. Ask them to go back to their own order first.");
     if (what === "where") { const seen: string[] = []; this.l.inside(this.camera.seen(), (id) => { seen.push(id); }); return { seen: seen.length > 60 ? [] : this.inOrder(seen), selected: this.inOrder(this.sel), open: this.open?.id ?? null }; }
     if (what === "show") { const id = String(data); this.reach(id); const r = this.l.rect(id); if (!r) throw new Error("That document isn't in this view."); this.sel = new Set([id]); this.zoomTo(r); this.bump(); return true; }
     if (what === "layout") return (data as string[]).flatMap((id) => { const r = this.l.rect(id), d = this.docs.get(id); return r && d ? [{ id, title: titleOf(d.path), x: r.x, y: Math.round(r.y), w: r.w, h: Math.round(r.h), ...(d.shape ? { shape: d.shape } : {}) }] : []; });
@@ -569,7 +589,6 @@ export class Wall {
     if (what === "shape") { this.shape(data as { id: string; shape: string }[]); return true; }
     if (what === "puzzle") return this.puzzle(data as string[]);
     if (what === "group") {
-      if (this.viewed) throw new Error("The person is looking at the wall another way right now. Ask them to go back to their own order first.");
       const { ids, name, columns } = data as { ids: string[]; name: string; columns: number }, here = ids.filter((id) => this.docs.has(id)), list = columns ? here : this.inOrder(here), at = list.length ? this.l.rect(list[0]!) : undefined;
       if (!at) throw new Error("Those documents aren't on this wall.");
       const patch = applyDrop(this.l, this.docs, list, { kind: "free", x: Math.round(at.x / UNIT), y: Math.round(at.y / ROW), mark: at }, randomId);

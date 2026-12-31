@@ -23,6 +23,8 @@ export class Hub {
   held = new Map<string, Held>();
   /** Called when a storage has been given its corner. */
   placed: (id: string, at: { x: number; y: number }) => void = () => {};
+  /** Called when something may be new in the drawer of a storage. */
+  drawer: (id: string) => void = () => {};
   private emit: (e: HubEvent) => void;
   constructor(emit: (e: HubEvent) => void) { this.emit = emit; }
 
@@ -52,7 +54,8 @@ export class Hub {
       h.found = e.found; h.state = e.done ? (h.place.away ? "away" : "ok") : "looking";
       if (e.done && !h.at && h.place.docs.size) { h.at = this.corner(h); this.placed(id, h.at); this.emit(this.all(h)); }
       this.tell(id);
-    } else if (e.type === "vanished") this.emit({ ...e, part: id });
+    } else if (e.type === "drawer") this.drawer(id);
+    else if (e.type === "vanished") this.emit({ ...e, part: id });
     else if (e.type === "notice") this.emit(e);
   }
   private out(h: Held, g: Group): Group { return { ...g, x: g.x + h.at!.x, y: g.y + h.at!.y, part: h.place.id }; }
@@ -80,6 +83,7 @@ export class Hub {
     if (!p) throw new Error("The storage it belongs to isn't on this wall any more.");
     return p.write(id, bytes, base);
   }
+  change(id: string, turn: (bytes: Uint8Array, hash: string) => Uint8Array | null): Promise<{ before: string; after: string } | null> { return this.need(id).change(id, turn); }
   async create(rel: string, bytes: Uint8Array, spot: Spot | null, part?: string): Promise<Doc> {
     const p = (part && this.held.get(part)?.place) || this.places[0];
     if (!p) throw new Error("Put a storage on this wall first.");

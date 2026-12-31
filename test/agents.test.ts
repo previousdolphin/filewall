@@ -13,6 +13,7 @@ import { readWord } from "../shared/blood.ts";
 import { Gate } from "../shared/gate.ts";
 import { Hub } from "../shared/hub.ts";
 import { Place } from "../shared/place.ts";
+import { Proposals } from "../shared/proposals.ts";
 import { setup, TOOLS } from "../shared/tools.ts";
 
 const built = path.join(import.meta.dirname, "../blood/built"), bytes = (s: string) => new TextEncoder().encode(s), sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -28,8 +29,9 @@ async function open(allowed: Partial<Allowed>, asks: (what: string, data: unknow
   await fs.mkdir(data);
   for (const [p, t] of Object.entries(FILES)) { await fs.mkdir(path.dirname(path.join(dir, p)), { recursive: true }); await fs.writeFile(path.join(dir, p), t); }
   const place = await Place.open(new LocalDisk(dir), { device: "Studio", name: "Box", watch: false }), hub = new Hub(() => {}), did: string[] = [];
+  const all = new Proposals(hub, { device: "Studio", deviceId: "studio", changed: () => {} }); hub.drawer = (id) => void all.look(id);
   hub.add(place, "folder", dir, { x: 0, y: 0 }); await place.scan();
-  const agents = new Agents({ data, hub: () => hub, find: (q) => place.live().filter((d) => FILES[d.path]?.includes(q)).map((d) => ({ id: d.id, n: 1 })), words: (id) => FILES[place.docs.get(id)?.path ?? ""], word: (b) => readWord(word, b), ask: async (what, _by, d) => asks(what, d), changed: () => {}, did: (_b, say) => { did.push(say); } }, { on: true, level: 0, folders: [], ...allowed });
+  const agents = new Agents({ data, hub: () => hub, proposals: () => all, find: (q) => place.live().filter((d) => FILES[d.path]?.includes(q)).map((d) => ({ id: d.id, n: 1 })), words: (id) => FILES[place.docs.get(id)?.path ?? ""], word: (b) => readWord(word, b), ask: async (what, _by, d) => asks(what, d), changed: () => {}, did: (_b, say) => { did.push(say); } }, { on: true, level: 0, folders: [], ...allowed });
   await agents.start();
   const input = new PassThrough(), output = new PassThrough(), over = bridge(data, path.join(built, "gate.wasm"), "1", input, output), waiting = new Map<number, (a: Answer) => void>(), notes: string[] = [];
   let text = "", id = 0;
@@ -38,7 +40,7 @@ async function open(allowed: Partial<Allowed>, asks: (what: string, data: unknow
   await send("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-code", version: "1" } });
   input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
   const use = async (name: string, args: object = {}) => { const r = await send("tools/call", { name, arguments: args }), t = r.result?.content?.[0]?.text ?? r.error?.message ?? ""; return { bad: !!r.error || !!r.result?.isError, text: t, get json() { return JSON.parse(t) as any; } }; };
-  return { dir, data, place, hub, agents, send, use, notes, did, id: (p: string) => place.live().find((d) => d.path === p)!.id, read: (p: string) => fs.readFile(path.join(dir, p), "utf8"), close: async () => { input.end(); await over; agents.stop(); await place.close(); } };
+  return { dir, data, place, hub, all, agents, send, use, notes, did, id: (p: string) => place.live().find((d) => d.path === p)!.id, read: (p: string) => fs.readFile(path.join(dir, p), "utf8"), close: async () => { input.end(); await over; agents.stop(); await place.close(); } };
 }
 
 test("looks around, and can't change anything until that is allowed", async () => {

@@ -17,7 +17,7 @@ const [out] = await packager({
   ignore: (p) => p !== "" && !/^\/(package\.json$|dist-desktop(\/|$)|sample(\/|$))/.test(p),
 });
 // This changes the program, so it has to happen before it is signed.
-fuse(programOf(out, platform));
+fuse(programOf(out, platform), platform);
 if (platform !== process.platform) console.log(`\nDone: ${out}\n${platform === "darwin" ? "It still needs a signature before a Mac will open it. On the Mac, run: codesign --force --deep --sign - FileWall.app\n" : ""}`);
 else if (platform === "darwin") {
   // An app has to carry some signature to open on a Mac. This one says "made on this computer".

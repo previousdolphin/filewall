@@ -10,6 +10,7 @@ import { mac } from "./bits.tsx";
 import { setWheelIs, type WheelIs, wheelIs } from "./hands.ts";
 import { Icon } from "./icons.tsx";
 import { AgentsPanel } from "./agents.tsx";
+import { SuggestionsPanel } from "./suggestions.tsx";
 import { InsightsPanel } from "./insights.tsx";
 import { LookPanel } from "./looks.tsx";
 import { ShapePanel } from "./shapes.tsx";
@@ -27,11 +28,11 @@ function Open({ wall, p }: { wall: Wall; p: NonNullable<Wall["panel"]> }) {
   // The keyboard goes into the panel, and back to where it was.
   const head = useRef<HTMLHeadingElement>(null), close = () => { wall.panel = null; wall.bump(); };
   useEffect(() => { const was = document.activeElement as HTMLElement | null; head.current?.focus({ preventScroll: true }); return () => { if (was?.isConnected && (!document.activeElement || document.activeElement === document.body)) was.focus({ preventScroll: true }); }; }, []);
-  const title = p.kind === "versions" ? "Earlier versions" : p.kind === "sync" ? "Cloud" : p.kind === "storage" ? "Storage" : p.kind === "look" ? "Look" : p.kind === "agents" ? "Agents" : p.kind === "shape" ? "Shape" : p.kind === "area" ? (wall.groups.get(p.id)?.name || "This group") : p.kind === "insights" ? "What’s here" : matchMedia("(pointer: coarse)").matches ? "How it works" : "Shortcuts";
+  const title = p.kind === "versions" ? "Earlier versions" : p.kind === "sync" ? "Cloud" : p.kind === "storage" ? "Storage" : p.kind === "look" ? "Look" : p.kind === "agents" ? "Agents" : p.kind === "suggestions" ? "Suggestions" : p.kind === "shape" ? "Shape" : p.kind === "area" ? (wall.groups.get(p.id)?.name || "This group") : p.kind === "insights" ? "What’s here" : matchMedia("(pointer: coarse)").matches ? "How it works" : "Shortcuts";
   return (
     <aside ref={box} className="panel" data-ui aria-label={title} onKeyDown={(e) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); close(); } }}>
       <h2 ref={head} tabIndex={-1}>{title}<button type="button" aria-label="Close" onClick={close}><Icon name="close" /></button></h2>
-      {p.kind === "versions" ? <Versions key={p.id} wall={wall} id={p.id} /> : p.kind === "area" ? <AreaPanel key={p.id} wall={wall} id={p.id} /> : p.kind === "sync" ? <Cloud wall={wall} /> : p.kind === "storage" ? <StoragePanel wall={wall} /> : p.kind === "look" ? <LookPanel wall={wall} /> : p.kind === "agents" ? <AgentsPanel wall={wall} /> : p.kind === "shape" ? <ShapePanel wall={wall} /> : p.kind === "insights" ? <InsightsPanel wall={wall} /> : <Help />}
+      {p.kind === "versions" ? <Versions key={p.id} wall={wall} id={p.id} /> : p.kind === "area" ? <AreaPanel key={p.id} wall={wall} id={p.id} /> : p.kind === "sync" ? <Cloud wall={wall} /> : p.kind === "storage" ? <StoragePanel wall={wall} /> : p.kind === "look" ? <LookPanel wall={wall} /> : p.kind === "agents" ? <AgentsPanel wall={wall} /> : p.kind === "suggestions" ? <SuggestionsPanel wall={wall} /> : p.kind === "shape" ? <ShapePanel wall={wall} /> : p.kind === "insights" ? <InsightsPanel wall={wall} /> : <Help />}
     </aside>
   );
 }

@@ -10,6 +10,7 @@ import { type DavAt, DavDisk } from "../shared/webdav.ts";
 import { LocalDisk } from "./disk.ts";
 import { SqliteKeeper } from "./keep.ts";
 import { Skimmer } from "../shared/skimmer.ts";
+import { Proposals } from "../shared/proposals.ts";
 import { Readers } from "./readers.ts";
 import { Sync, type SyncStatus } from "./sync.ts";
 
@@ -24,7 +25,7 @@ export interface Outside {
   /** The cloud a storage is kept in as well, if any. */
   cloud(place: Place, at: StoreAt): { url: string; key: string } | null;
   changed(): void;
-  tell(e: HubEvent | { type: "parts" } | { type: "read"; ids: string[] } | { type: "sync"; part: string; sync: SyncStatus & { url?: string } }): void;
+  tell(e: HubEvent | { type: "parts" } | { type: "suggestions" } | { type: "read"; ids: string[] } | { type: "sync"; part: string; sync: SyncStatus & { url?: string } }): void;
 }
 interface Open { at: StoreAt; place: Place; keeper: SqliteKeeper; skimmer: Skimmer | null; sync: Sync | null }
 
@@ -42,6 +43,8 @@ export class Storages {
   /** Storages that belong to this wall but couldn't be opened, and why. */
   missing = new Map<StoreAt, string>();
   readers: Readers;
+  /** Changes that agents and people suggested, until somebody says yes or no. */
+  proposals: Proposals;
   private o: Outside;
   private closed = false;
 
@@ -49,6 +52,8 @@ export class Storages {
     this.wall = wall; this.o = o;
     this.hub = new Hub((e) => o.tell(e));
     this.readers = new Readers(o.reader);
+    this.proposals = new Proposals(this.hub, { device: o.device, deviceId: o.deviceId, changed: () => o.tell({ type: "suggestions" }) });
+    this.hub.drawer = (id) => void this.proposals.look(id).catch(() => {});
     this.hub.placed = (id, at) => { const s = this.open.get(id)?.at; if (s && (s.x !== at.x || s.y !== at.y)) { s.x = at.x; s.y = at.y; o.changed(); } };
   }
 
@@ -81,6 +86,7 @@ export class Storages {
     this.open.set(place.id, o);
     this.hub.add(place, at.kind, at.where, at.x === null || at.y === null ? null : { x: at.x, y: at.y });
     this.o.tell({ type: "parts" });
+    void this.proposals.look(place.id).catch(() => {});
     void place.scan().then(async () => {
       if (this.open.get(place.id) !== o) return;
       let last = 0;

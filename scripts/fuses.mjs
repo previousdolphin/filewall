@@ -8,15 +8,18 @@ const MARK = Buffer.from("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"), OFF = 0x30, ON = 0
 export const FUSES = [
   [0, OFF, "run as plain Node"], [1, ON, "encrypt cookies"], [2, OFF, "listen to NODE_OPTIONS"], [3, OFF, "let a debugger in"], [5, ON, "only load the app from its own archive"],
 ];
+/** Windows hands a program with windows nothing to read from an agent, so there the agent's end of the door runs as plain
+ *  Node, see desktop/connect.ts. Windows gives no rights to single apps, so nothing can be borrowed that way. */
+const set = (n, to, platform) => (n === 0 && platform === "win32" ? ON : to);
 /** Sets them in the program itself, and says how many times the row was found: once for each kind of processor in it. */
-export function setFuses(program) {
+export function setFuses(program, platform) {
   let found = 0;
   for (let at = program.indexOf(MARK); at >= 0; at = program.indexOf(MARK, at + 1)) {
     const row = at + MARK.length, many = program[row + 1];
     if (program[row] !== 1) throw new Error("Electron keeps its switches in a new way. Look at @electron/fuses before going on.");
     for (const [n, to, what] of FUSES) {
       if (n >= many || ![OFF, ON].includes(program[row + 2 + n])) throw new Error(`This Electron has no switch to ${what} any more.`);
-      program[row + 2 + n] = to;
+      program[row + 2 + n] = set(n, to, platform);
     }
     found++;
   }
@@ -25,4 +28,4 @@ export function setFuses(program) {
 }
 /** Where the switches are in an app that was just put together. */
 export const programOf = (out, platform) => platform === "darwin" ? join(out, "FileWall.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework") : join(out, platform === "win32" ? "FileWall.exe" : "FileWall");
-export function fuse(file) { const b = readFileSync(file); setFuses(b); writeFileSync(file, b); }
+export function fuse(file, platform) { const b = readFileSync(file); setFuses(b, platform); writeFileSync(file, b); }

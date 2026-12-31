@@ -31,7 +31,8 @@ export const editable = (d: Doc): boolean => canEdit(d.path) && drawable(d, true
 let db: Promise<IDBDatabase | null> | null = null;
 function open(): Promise<IDBDatabase | null> {
   return (db ??= new Promise((ok) => {
-    const r = indexedDB.open("wall-pages", VERSION);
+    let r: IDBOpenDBRequest;
+    try { r = indexedDB.open("wall-pages", VERSION); } catch { ok(null); return; } // a frame that may not keep anything
     r.onupgradeneeded = () => { for (const n of [...r.result.objectStoreNames]) r.result.deleteObjectStore(n); for (const n of ["stills", "fonts", "pictures", "seen"]) r.result.createObjectStore(n); };
     r.onsuccess = () => ok(r.result);
     r.onerror = r.onblocked = () => ok(null); // private window: draw everything afresh each time

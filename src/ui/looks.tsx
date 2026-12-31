@@ -115,18 +115,18 @@ export function Trying(): void {
     const answer = (value: unknown) => void desk.call("answered", e.ask, value);
     if (e.what === "look" && typeof e.data !== "string") answer({ how: guide(), now: JSON.parse(writeTheme(looks.now)), dark: looks.dark });
     else if (e.what === "look") { try { answer(looks.try(e.data as string, e.by)); } catch (x) { answer({ ok: false, notes: [x instanceof Error ? x.message : String(x)] }); } }
-    else if (e.what === "allow") { asked.list = [...asked.list, { ask: e.ask, by: e.by, ...(e.data as { title: string; lines: string[] }), answer: (yes) => { asked.drop(e.ask); answer(yes); } }]; asked.tell(); }
+    else if (e.what === "allow") { asked.list = [...asked.list, { ask: e.ask, by: e.by, ...(e.data as { title: string; lines: string[]; id?: string }), answer: (yes) => { asked.drop(e.ask); answer(yes); } }]; asked.tell(); }
     else if (e.what === "never mind") asked.drop(e.ask);
   });
 }
-interface May { ask: number; by: string; title: string; lines: string[]; answer: (yes: boolean) => void }
+interface May { ask: number; by: string; title: string; lines: string[]; /** It is kept, so it can also be answered later. */ id?: string; answer: (yes: boolean | null) => void }
 /** What agents are waiting to be allowed. */
 const asked = { list: [] as May[], fns: new Set<() => void>(), tell() { for (const f of asked.fns) f(); }, drop(n: number) { asked.list = asked.list.filter((a) => a.ask !== n); asked.tell(); }, hear: (f: () => void) => { asked.fns.add(f); return () => { asked.fns.delete(f); }; } };
 function Ask({ host }: { host: HTMLElement }) {
   useLooks();
   const may = useSyncExternalStore(asked.hear, () => asked.list)[0], t = looks.trial, up = !!(t || may);
   useEffect(() => { if (!up) { if (host.matches(":popover-open")) host.hidePopover(); return; } if (!host.isConnected) document.body.append(host); const side = document.querySelector(".panel")?.getBoundingClientRect(), free = side && side.left > 420 ? side.left : innerWidth; host.style.setProperty("--mid", `${free / 2}px`); if (!host.matches(":popover-open")) host.showPopover(); }, [up, host]);
-  if (may) return <><p role="alert"><b>{may.by}</b> wants to {may.title}.</p>{may.lines.length > 0 && <pre tabIndex={0}>{may.lines.map((l, i) => <span key={i} className={l.startsWith("+ ") ? "in" : l.startsWith("- ") ? "out" : ""}>{l}{"\n"}</span>)}</pre>}<button type="button" className="main" onClick={() => may.answer(true)}>Allow</button><button type="button" onClick={() => may.answer(false)}>Don’t allow</button></>;
+  if (may) return <><p role="alert"><b>{may.by}</b> wants to {may.title}.</p>{may.lines.length > 0 && <pre tabIndex={0}>{may.lines.map((l, i) => <span key={i} className={l.startsWith("+ ") ? "in" : l.startsWith("- ") ? "out" : ""}>{l}{"\n"}</span>)}</pre>}<button type="button" className="main" onClick={() => may.answer(true)}>Allow</button><button type="button" onClick={() => may.answer(false)}>Don’t allow</button>{may.id && <button type="button" onClick={() => may.answer(null)}>Later</button>}</>;
   if (!t) return null;
   return <><p role="status">{t.by ? `${t.by} made this look for you: ${t.theme.name}.` : `Trying ${t.theme.name}.`}</p><button type="button" className="main" onClick={() => looks.keep()}>Keep it</button><button type="button" onClick={() => looks.undo()}>Undo</button></>;
 }

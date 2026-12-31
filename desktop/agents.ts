@@ -12,6 +12,8 @@ import { sha256 } from "../shared/disk.ts";
 import type { Hub } from "../shared/hub.ts";
 import { insights, sameFiles } from "../shared/insights.ts";
 import { baseOf, canEdit, cleanPath, dirOf, extOf, kindOf, titleOf } from "../shared/paths.ts";
+import { inTurn } from "../shared/place.ts";
+import type { Did, Listed, Op, Proposals } from "../shared/proposals.ts";
 import { shapeGuide, wrongShape } from "../shared/shape.ts";
 import { readText } from "../shared/text.ts";
 import { type Level, toolNamed } from "../shared/tools.ts";
@@ -19,20 +21,25 @@ import type { Doc } from "../shared/types.ts";
 import { type FromBridge, keyFile, meeting, type ToBridge } from "./bridge.ts";
 
 export interface Allowed { on: boolean; level: Level; /** Paths that begin with the id of a storage. Empty means everything on the wall. */ folders: string[] }
-interface Undo { moves?: { id: string; from: string; to: string }[]; wrote?: { id: string; before: string; after: string }; made?: string }
-export interface Entry { n: number; at: number; by: string; say: string; undo?: Undo; undone?: boolean }
+interface Wrote { id: string; before: string; after: string }
+interface Undo { moves?: { id: string; from: string; to: string }[]; wrote?: Wrote | Wrote[]; made?: string | string[] }
+export interface Entry { n: number; at: number; by: string; say: string; undo?: Undo; undone?: boolean; /** The suggestion it came from, and which parts of it. */ from?: { id: string; ops: number[] } }
+/** What became of a suggestion that was accepted. */
+interface Carried { change: number; did: Map<number, Did>; left: { n: number; why: string }[] }
 export interface AgentsNow extends Allowed { here: string[]; log: { n: number; at: number; by: string; say: string; can: boolean; undone: boolean }[]; areas: { path: string; name: string }[] }
 
 export interface Around {
   data: string;
   hub(): Hub | null;
+  /** Where suggestions are kept until somebody answers. */
+  proposals(): Proposals | null;
   find(q: string): { id: string; n: number }[];
   /** The words of a document that was read before. */
   words(id: string): string | undefined;
   /** Word files as clean text, by the reader in Blood. */
   word(bytes: Uint8Array): string | null;
   /** Asks the window, which knows what the person sees. */
-  ask(what: "where" | "show" | "group" | "layout" | "shape" | "puzzle" | "dress" | "look" | "allow", by: string, data: unknown, ms?: number): Promise<unknown>;
+  ask(what: "save" | "where" | "show" | "group" | "layout" | "shape" | "puzzle" | "dress" | "look" | "allow", by: string, data: unknown, ms?: number): Promise<unknown>;
   changed(): void;
   /** An agent has changed something, and the person should hear of it. */
   did(by: string, say: string, n: number, can: boolean): void;
@@ -40,6 +47,8 @@ export interface Around {
 type Args = Record<string, unknown>;
 class No extends Error {}
 const ASIDE = "Set aside", PART = 60_000, MOST = 500;
+/** How long an agent waits for an answer. After that its suggestion stays, and it can go on with something else. */
+const PATIENCE = 25_000;
 
 export class Agents {
   allowed: Allowed;
@@ -141,7 +150,7 @@ export class Agents {
     if (!this.inside(t.part, t.path)) throw new No("That folder isn't one the person has given to agents.");
     return t;
   }
-  private taken(part: string, p: string, but?: string): boolean { const low = p.toLowerCase(); return [...this.hub().held.get(part)!.place.docs.values()].some((d) => !d.gone && d.id !== but && d.path.toLowerCase() === low); }
+  private taken(part: string, p: string, but?: string): boolean { const d = this.hub().held.get(part)!.place.at(p, true); return !!d && d.id !== but; }
 
   // ── Changing ──────────────────────────────────────────────────────────────
 
@@ -152,9 +161,52 @@ export class Agents {
     if (said === true) return;
     throw new No(said === false ? "The person said no. Ask them what they would like instead." : "The person hasn't answered yet. Tell them that FileWall is asking, then try again.");
   }
-  private note(by: string, say: string, undo?: Undo): number {
+
+  // ── Suggestions ───────────────────────────────────────────────────────────
+
+  /** Somebody answered in the list, while the agent was still waiting. */
+  private asking = new Map<string, (v: Carried | false) => void>();
+  /**
+   * With "ask first", what an agent wants to do to files is written down before the person is asked. If they answer
+   * later, or on another computer, it is still there. Null means: go ahead, it is allowed.
+   */
+  private async suggest(by: string, part: string, title: string, ops: Op[], lines: string[]): Promise<Carried | { waiting: string; say: string } | null> {
+    const all = this.o.proposals();
+    if (this.allowed.level >= 2) return null;
+    let id = "";
+    try { id = (await all?.make(part, by, true, title, ops)) ?? ""; } catch (e) { if (/waiting already/.test(String(e))) throw new No((e as Error).message); }
+    // A storage that can't be written to can't keep a suggestion either. Then the question is all there is.
+    if (!id) { await this.may(by, title, lines); return null; }
+    const told = new Promise<Carried | false>((ok) => this.asking.set(id, ok)), said = await Promise.race([this.o.ask("allow", by, { title, lines: lines.slice(0, 200), id }, PATIENCE).then((v) => (typeof v === "boolean" ? v : null), () => null), told]).finally(() => this.asking.delete(id));
+    if (said === false) { await all!.decline(id).catch(() => {}); throw new No("The person said no. Ask them what they would like instead."); }
+    if (said === null) return { waiting: id.slice(0, 8), say: "Nothing has changed yet. The person hasn't answered, so your suggestion waits in FileWall, under Agents. They can accept it whenever they like. Go on with something else, and call suggestions later to see what became of it." };
+    return said === true ? this.carry(id) : said;
+  }
+  /** What somebody is typing at this moment goes into its file first, or it would end up in a copy. */
+  private async settle(): Promise<void> { if ((await this.o.ask("save", "", null, 10_000).catch(() => true)) === false) throw new No("What is being written on the wall can't be saved right now, so nothing else was changed. Try again in a moment."); }
+  /** Does what was suggested, as far as it still fits, and writes it down so that it can be taken back. */
+  private async carry(id: string, which?: number[], sure = false): Promise<Carried> {
+    await this.settle();
+    const { p, did, left } = await this.o.proposals()!.accept(id, which, sure), moves: NonNullable<Undo["moves"]> = [], wrote: Wrote[] = [], made: string[] = [];
+    for (const d of did.values()) { if (d.made) made.push(d.made); else if (d.doc && d.before && d.after) wrote.push({ id: d.doc, before: d.before, after: d.after }); else if (d.doc && d.from && d.to) moves.push({ id: d.doc, from: d.from, to: d.to }); }
+    if (!did.size) return { change: 0, did, left };
+    const undo: Undo = { ...(moves.length ? { moves } : {}), ...(wrote.length ? { wrote } : {}), ...(made.length ? { made } : {}) };
+    return { change: this.note(p.by, toldAs(p.ops.filter((_, n) => did.has(n)), p.say), Object.keys(undo).length ? undo : undefined, { id, ops: [...did.keys()] }), did, left };
+  }
+  /** The person answers in the list. */
+  async answer(id: string, yes: boolean, which?: number[], sure = false): Promise<string> {
+    const all = this.o.proposals();
+    if (!all) throw new No("No wall is open in FileWall.");
+    const told = this.asking.get(id);
+    if (!yes) { await all.decline(id, which); if (!which) told?.(false); return ""; }
+    const r = await this.carry(id, which, sure);
+    if (!which && r.did.size) told?.(r);
+    if (!r.did.size && r.left.length) throw new No(r.left[0]!.why);
+    return r.left.length ? `${r.did.size} of ${r.did.size + r.left.length} done. ${r.left[0]!.why} What is left stays in the list.` : "";
+  }
+  private note(by: string, say: string, undo?: Undo, from?: Entry["from"]): number {
     const n = (this.log.at(-1)?.n ?? 0) + 1;
-    this.log = [...this.log, { n, at: Date.now(), by, say, undo }].slice(-MOST);
+    this.log = [...this.log, { n, at: Date.now(), by, say, undo, from }].slice(-MOST);
     void this.save(); this.o.changed();
     if (by !== "You") this.o.did(by, say, n, !!undo);
     return n;
@@ -164,6 +216,19 @@ export class Agents {
   saved(): Promise<void> { return this.saving.catch(() => {}); }
   private save(): Promise<void> { return (this.saving = this.saving.catch(() => {}).then(async () => { await fs.writeFile(`${this.logFile}.tmp`, JSON.stringify(this.log), { mode: 0o600 }); await fs.rename(`${this.logFile}.tmp`, this.logFile); })); }
 
+  /** Each storage keeps the suggestions about its own files, so there is one for each. */
+  private async suggestMoves(by: string, title: string, moves: { d: Doc; to: { part: string; path: string } }[]): Promise<unknown> {
+    if (this.allowed.level >= 2) return null;
+    const parts = [...new Set(moves.map((m) => m.d.part!))], all: Record<string, unknown>[] = [];
+    for (const part of parts) {
+      const mine = moves.filter((m) => m.d.part === part), got = await this.suggest(by, part, title, mine.map(({ d, to }) => ({ do: "move", doc: d.id, path: d.path, to: to.path, size: d.size, hash: d.hash })), mine.map(({ d, to }) => (to.path.startsWith(`${ASIDE}/`) ? d.path : `${d.path}  →  ${to.path}`)));
+      if (!got) all.push(await this.move(by, mine, title[0]!.toUpperCase() + title.slice(1)));
+      else if ("waiting" in got) all.push(got);
+      else if (!got.did.size) throw new No(got.left[0]?.why ?? "Nothing was moved. The storage didn't allow it.");
+      else all.push({ done: got.did.size, change: got.change, ...(got.left.length ? { not_moved: got.left.map((l) => l.why) } : {}) });
+    }
+    return all.length === 1 ? all[0] : { storages: all };
+  }
   private async move(by: string, moves: { d: Doc; to: { part: string; path: string } }[], say: string): Promise<{ done: number; change: number }> {
     await this.hub().patch(moves.map(({ d, to }) => ({ id: d.id, path: to.path })), []);
     // Where they really are now. A storage may have had a reason to choose another name.
@@ -179,18 +244,24 @@ export class Agents {
     if (e.undone) throw new No(`Change ${e.n} was undone before.`);
     const hub = this.hub(), { moves, wrote, made } = e.undo, live = (id: string) => { const d = hub.of(id)?.docs.get(id); return d && !d.gone ? d : undefined; };
     if (moves) {
-      const back = moves.filter((m) => live(m.id)?.path === m.to && !this.taken(hub.of(m.id)!.id, m.from, m.id));
+      // A name that another of them is about to give back counts as free.
+      const there = moves.filter((m) => live(m.id)?.path === m.to), leaving = new Set(there.map((m) => m.id)), back = there.filter((m) => { const d = hub.of(m.id)!.at(m.from, true); return !d || leaving.has(d.id); });
       if (!back.length) throw new No("Those files have been moved again since, or something else is in their place.");
       await hub.patch(back.map((m) => ({ id: m.id, path: m.from })), []);
     }
-    if (wrote) {
-      const { bytes, stamp } = await hub.read(wrote.id);
-      if ((await sha256(bytes)) !== wrote.after) throw new No("Someone has written in it since. Earlier versions, in the menu of the document, has the old text.");
-      await hub.write(wrote.id, await hub.readVersion(wrote.id, wrote.before), stamp);
+    const texts = [wrote ?? []].flat(), wrong: string[] = [];
+    for (const t of texts) {
+      if (!live(t.id)) { wrong.push("It isn't on the wall any more."); continue; }
+      const { bytes, stamp } = await hub.read(t.id);
+      if ((await sha256(bytes)) !== t.after) { wrong.push("Someone has written in it since. Earlier versions, in the menu of the document, has the old text."); continue; }
+      await hub.write(t.id, await hub.readVersion(t.id, t.before), stamp);
     }
     // Even what an agent made is only set aside. Someone may have written in it.
-    if (made) { const d = live(made); if (!d) throw new No("It isn't on the wall any more."); await hub.patch([{ id: made, path: `${ASIDE}/${baseOf(d.path)}` }], []); }
+    const files = [made ?? []].flat();
+    for (const id of files) { const d = live(id); if (!d) wrong.push("It isn't on the wall any more."); else await hub.patch([{ id, path: `${ASIDE}/${baseOf(d.path)}` }], []); }
+    if (wrong.length && wrong.length === texts.length + files.length && !moves) throw new No(wrong[0]!);
     e.undone = true;
+    if (e.from) await this.o.proposals()?.undone(e.from.id, e.from.ops).catch(() => {});
     this.note(by, `Undid: ${e.say}`);
     return `Undone: ${e.say}`;
   }
@@ -245,7 +316,9 @@ export class Agents {
       if (this.taken(t.part, t.path)) throw new No("There is a file of that name already. Choose another name, or edit that one.");
       if (text.length > 5_000_000) throw new No("That is too long for one document.");
       const where = `${this.nameOf(t.part)}/${t.path}`;
-      await this.may(by, `create ${where}`, text.split("\n").slice(0, 40));
+      const got = await this.suggest(by, t.part, `create ${where}`, [{ do: "create", path: t.path, text }], text.split("\n").slice(0, 40));
+      if (got && "waiting" in got) return got;
+      if (got) { const m = got.did.get(0); if (!m?.made) throw new No(got.left[0]?.why ?? "It couldn't be made."); return { id: m.made, path: `${this.nameOf(t.part)}/${m.to}`, change: got.change }; }
       const d = await this.hub().create(t.path, new TextEncoder().encode(text), null, t.part);
       return { id: d.id, path: `${this.nameOf(t.part)}/${d.path}`, change: this.note(by, `Created ${titleOf(d.path)}`, { made: d.id }) };
     },
@@ -256,10 +329,14 @@ export class Agents {
       const { bytes, stamp } = await this.hub().read(d.id), f = readText(bytes), n = f.text.split(find).length - 1;
       if (!n) throw new No("That passage isn't in the document. Fetch it again and copy the passage exactly.");
       if (n > 1 && a.all !== true) throw new No(`That passage is there ${n} times. Take a longer one, or set all.`);
-      await this.may(by, `edit ${this.pathOf(d)}${n > 1 ? `, in ${n} places` : ""}`, [...find.split("\n").slice(0, 60).map((l) => `- ${l}`), ...put.split("\n").slice(0, 60).map((l) => `+ ${l}`)]);
-      const next = f.encode(f.text.split(find).join(put)), before = await sha256(bytes), w = await this.hub().write(d.id, next, stamp);
+      const next = f.encode(f.text.split(find).join(put)), before = await sha256(bytes), after = await sha256(next);
+      const got = await this.suggest(by, d.part!, `edit ${this.pathOf(d)}${n > 1 ? `, in ${n} places` : ""}`, [{ do: "edit", doc: d.id, path: d.path, base: before, after, edits: [[find, put, n]] }], [...find.split("\n").slice(0, 60).map((l) => `- ${l}`), ...put.split("\n").slice(0, 60).map((l) => `+ ${l}`)]);
+      if (got && "waiting" in got) return got;
+      if (got) { const m = got.did.get(0); if (!m) throw new No(got.left[0]?.why ?? "It couldn't be changed."); return m.made ? { id: m.made, say: `The person changed it at the same moment, so your version is a new document next to it: ${baseOf(m.to!)}.`, change: got.change } : { id: m.doc, replaced: n, change: got.change }; }
+      await this.settle();
+      const w = await this.hub().write(d.id, next, stamp);
       if (w.copied) return { id: w.id, say: `The person changed it at the same moment, so your version is a new document next to it: ${baseOf(w.copied)}.`, change: this.note(by, `Edited ${titleOf(d.path)}, as a copy`, { made: w.id }) };
-      return { id: d.id, replaced: n, change: this.note(by, `Edited ${titleOf(d.path)}`, { wrote: { id: d.id, before, after: await sha256(next) } }) };
+      return { id: d.id, replaced: n, change: this.note(by, `Edited ${titleOf(d.path)}`, { wrote: { id: d.id, before, after } }) };
     },
     move_documents: async (a, by) => {
       const moves = (a.moves as string[]).map((m) => { const i = m.indexOf("->"); if (i < 0) throw new No(`Write each one as: id -> Storage/Folder/Name.docx. This isn't: ${m.slice(0, 80)}`); const d = this.doc(m.slice(0, i).trim()), to = this.target(m.slice(i + 2)); return { d, to }; }), wrong: string[] = [], seen = new Set<string>(), leaving = new Set(moves.map((m) => m.d.id));
@@ -271,22 +348,22 @@ export class Agents {
         const key = `${to.part}/${to.path.toLowerCase()}`;
         if (to.part !== d.part) wrong.push(`${titleOf(d.path)} can't go to another storage`);
         else if (seen.has(key)) wrong.push(`Two documents would be called ${to.path}`);
-        else if ([...this.hub().held.get(to.part)!.place.docs.values()].some((q) => !q.gone && q.id !== d.id && !leaving.has(q.id) && q.path.toLowerCase() === to.path.toLowerCase())) wrong.push(`${to.path} is there already`);
+        else { const q = this.hub().held.get(to.part)!.place.at(to.path, true); if (q && q.id !== d.id && !leaving.has(q.id)) wrong.push(`${to.path} is there already`); }
         seen.add(key);
       }
       if (wrong.length) throw new No(`Nothing was moved. ${wrong.slice(0, 20).join(". ")}.`);
+      const free = new Set<string>(), at = new Map(moves.map((m) => [m.d.id, m.d.path]));
+      for (const m of inTurn(moves.map((m) => ({ id: m.d.id, path: m.to.path, part: m.d.part! })), (id) => at.get(id))) { if (this.taken(m.part, m.path, m.id) && !free.has(`${m.part}/${m.path.toLowerCase()}`)) throw new No(`Nothing was moved. ${baseOf(m.path)} is one of a ring of files that take each other's names. Give one of them another name first.`); free.add(`${m.part}/${at.get(m.id)!.toLowerCase()}`); }
       const lines = moves.map(({ d, to }) => `${d.path}  →  ${to.path}`);
       if (a.only_check === true) return { would_move: moves.length, moves: lines };
       const say = moves.length === 1 ? `move ${moves[0]!.d.path} to ${moves[0]!.to.path}` : `move or rename ${moves.length} documents`;
-      await this.may(by, say, lines);
-      return this.move(by, moves, moves.length === 1 ? `Moved ${titleOf(moves[0]!.d.path)} to ${moves[0]!.to.path}` : `Moved or renamed ${moves.length} documents`);
+      return (await this.suggestMoves(by, say, moves)) ?? this.move(by, moves, moves.length === 1 ? `Moved ${titleOf(moves[0]!.d.path)} to ${moves[0]!.to.path}` : `Moved or renamed ${moves.length} documents`);
     },
     set_aside: async (a, by) => {
       const docs = [...new Set(a.ids as string[])].map((id) => this.doc(id)).filter((d) => !d.path.startsWith(`${ASIDE}/`)), seen = new Set<string>();
       if (!docs.length) throw new No("They are set aside already.");
       const moves = docs.map((d) => { let p = `${ASIDE}/${d.path}`; for (let n = 2; this.taken(d.part!, p) || seen.has(`${d.part}/${p.toLowerCase()}`); n++) p = `${ASIDE}/${d.path.replace(/(\.[^./]+)?$/, ` ${n}$1`)}`; seen.add(`${d.part}/${p.toLowerCase()}`); return { d, to: { part: d.part!, path: p } }; });
-      await this.may(by, `set aside ${docs.length === 1 ? titleOf(docs[0]!.path) : `${docs.length} documents`}`, docs.map((d) => d.path));
-      return this.move(by, moves, `Set aside ${docs.length === 1 ? titleOf(docs[0]!.path) : `${docs.length} documents`}`);
+      return (await this.suggestMoves(by, `set aside ${docs.length === 1 ? titleOf(docs[0]!.path) : `${docs.length} documents`}`, moves)) ?? this.move(by, moves, `Set aside ${docs.length === 1 ? titleOf(docs[0]!.path) : `${docs.length} documents`}`);
     },
     group: async (a, by) => {
       const docs = [...new Set(a.ids as string[])].map((id) => this.doc(id)), name = String(a.name ?? "").trim().slice(0, 80);
@@ -324,6 +401,10 @@ export class Agents {
       this.note(by, say[0]!.toUpperCase() + say.slice(1));
       return { areas: n, say: "Only the wall changed, not the files. The person can undo it on the wall." };
     },
+    suggestions: async () => {
+      const all = this.o.proposals(), mine = (all?.list(true) ?? []).filter((l) => { const p = this.hub().held.get(l.part)?.place; return p && all!.pathsOf(l.id).every((q) => this.inside(l.part, q)); });
+      return { suggestions: mine.slice(0, 100).map((l) => ({ number: l.id.slice(0, 8), by: l.by, about: l.say, when: new Date(l.at).toISOString(), state: stateOf(l) })), ...(mine.length > 100 ? { more: mine.length - 100 } : {}) };
+    },
     undo: async (a, by) => {
       const n = a.number === undefined || a.number === null ? undefined : Number(a.number), e = n === undefined ? this.log.findLast((q) => q.undo && !q.undone) : this.log.find((q) => q.n === n);
       if (e?.undo) await this.may(by, `undo: ${e.say}`, []);
@@ -338,3 +419,13 @@ export class Agents {
     return this.o.words(d.id) ?? "";
   }
 }
+
+/** What was done, in the words of the list. */
+function toldAs(ops: Op[], say: string): string {
+  const one = ops.length === 1 ? ops[0]! : null, aside = ops.every((o) => o.do === "move" && o.to.startsWith(`${ASIDE}/`));
+  if (aside) return `Set aside ${one ? titleOf(one.path) : `${ops.length} documents`}`;
+  if (ops.every((o) => o.do === "move")) return one && one.do === "move" ? `Moved ${titleOf(one.path)} to ${one.to}` : `Moved or renamed ${ops.length} documents`;
+  if (one) return `${one.do === "create" ? "Created" : "Edited"} ${titleOf(one.path)}`;
+  return say ? say[0]!.toUpperCase() + say.slice(1) : `Changed ${ops.length} documents`;
+}
+const stateOf = (l: Listed): string => (l.open === l.parts ? "waiting" : l.open ? `${l.yes} of ${l.parts} accepted, ${l.open} waiting` : l.yes === l.parts ? "accepted" : l.no === l.parts ? "turned down" : l.undone === l.parts ? "accepted, then undone" : `${l.yes} of ${l.parts} accepted`);

@@ -4,6 +4,8 @@ import type { Wall } from "../wall.ts";
 
 /** Narrower than this on screen, a window can't be told apart well enough to act on it. */
 const GRABBABLE = 40;
+/** A page smaller than this, across on the screen, is as small as a stamp. Two dozen documents in a laptop's window are 94 wide, and there a title is still a title. */
+const STAMP = 72;
 
 /** What is under way right now. It is drawn on its own, so a drag never redraws the wall itself. */
 export interface Doing {
@@ -177,7 +179,8 @@ export class Hands {
   private click(g: Grip): void {
     const w = this.wall;
     if (w.areaMode) { w.areaMode = false; w.bump(); return; }
-    const key = g.onTitle ? g.win ?? `g:${g.key}` : "", now = performance.now(), twice = key !== "" && key === this.tap.key && now - this.tap.at < 420;
+    // From far away the title covers much of a page the size of a stamp. There, a click on it means the page.
+    const title = g.onTitle && (!g.win || PAGE_W * w.camera.cam.k >= STAMP), key = title ? g.win ?? `g:${g.key}` : "", now = performance.now(), twice = key !== "" && key === this.tap.key && now - this.tap.at < 420;
     this.tap = { key: twice ? "" : key, at: now };
     if (twice) { w.camera.stop(); w.renaming = key; w.bump(); return; }
     // The second half of a double click: by now something else is under the hand, but it is still the same wish.
@@ -187,7 +190,7 @@ export class Hands {
     if (g.kind === "group") { const q = w.l.group(g.key); if (q?.box) go(() => { w.openBox(g.key); if (g.spine) w.goTo(g.spine); }); else if (q) to(w.l.frame(q)); return; }
     if (!g.win) { void w.close(); if (w.sel.size) { w.sel.clear(); w.bump(); } return; }
     if (g.shift) { if (w.sel.has(g.win)) w.sel.delete(g.win); else w.sel.add(g.win); w.bump(); return; }
-    if (g.onTitle) { w.sel = new Set([g.win]); w.bump(); return; }
+    if (title) { w.sel = new Set([g.win]); w.bump(); return; }
     // Too small to have picked one on purpose: go closer to where it is.
     if (PAGE_W * w.camera.cam.k < GRABBABLE && !w.few) { const q = w.l.groupOf(g.win), f = q && w.l.frame(q), c = w.camera; if (f) { if (f.w * c.cam.k < c.w * 0.8 && f.h * c.cam.k < c.h * 0.8) to(f); else { const s = c.toWorld(g.x, g.y), wide = c.w / c.cam.k / 4; to({ x: s.x - wide / 2, y: s.y - wide / 3, w: wide, h: wide / 1.5 }); } } return; }
     const { win } = g, at = w.camera.toWorld(g.x, g.y), r = w.l.rect(win)!, { wide } = w.l.slot(win)!, down = Math.max(0, Math.floor((at.y - r.y) / CELL_H)), over = Math.max(0, Math.min(wide - 1, Math.floor((at.x - r.x) / PAGE_W)));
@@ -272,6 +275,8 @@ export class Hands {
     if (cmd && k === "f" && !e.altKey && !e.shiftKey) { e.preventDefault(); w.askFind(); return; }
     if (k === "escape") { if (this.grip) { this.drop(); return; } if (!typing || t.closest("[data-scroll]")) { w.escape(); e.preventDefault(); } return; }
     if (typing) return;
+    // With a page open, what is typed is meant for the page, even if it can't be written in or isn't ready for it yet. It must never make, move or remove a file.
+    if ((w.open || w.reading) && !cmd && (/^\p{L}$/u.test(k) || k === "delete" || k === "backspace" || (k.length === 1 && k !== " " && w.writable()))) return;
     // A button that was reached with the keyboard is pressed with the keyboard.
     if ((k === "enter" || e.code === "Space") && t.closest?.("button, a, summary, [role=option]")?.matches(":focus-visible")) return;
     if ((k === "delete" || k === "backspace") && t.closest?.("[data-ui]")?.matches(":focus-within") && t.matches(":focus-visible")) return;

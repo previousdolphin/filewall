@@ -40,6 +40,7 @@ export function Bar({ wall, slot, add }: { wall: Wall; slot: (el: HTMLElement | 
           <Zoom wall={wall} />
         </>
       )}
+      {wall.suggested.length > 0 && <button type="button" className="waiting" title="Suggestions that wait for your answer" aria-label={`${wall.suggested.length} ${wall.suggested.length === 1 ? "suggestion" : "suggestions"}`} onClick={() => { wall.panel = wall.panel?.kind === "suggestions" ? null : { kind: "suggestions" }; wall.bump(); }}><b>{wall.suggested.length}</b><span>{wall.suggested.length === 1 ? "suggestion" : "suggestions"}</span></button>}
       <Sync wall={wall} />
       {menu && <Menu {...menu} close={() => setMenu(null)} />}
     </header>

@@ -8,6 +8,7 @@ import { deflateRawSync, deflateSync, gunzipSync, inflateRawSync } from "node:zl
 import { Readers } from "../desktop/readers.ts";
 // @ts-expect-error it is plain JavaScript
 import { FUSES, setFuses } from "../scripts/fuses.mjs";
+import { command } from "../desktop/connect.ts";
 import { binder, Bundles } from "../shared/bundles.ts";
 import type { Disk, Entry } from "../shared/disk.ts";
 import { readDoc } from "../shared/doc.ts";
@@ -179,6 +180,9 @@ test("only a computer nearby may be reached without https", async () => {
 test("the packaged app can't be used to run other programs' code", () => {
   const row = (s: string, version = 1) => Buffer.concat([Buffer.from("...dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"), Buffer.from([version, s.length]), Buffer.from(`${s}...`)]), two = Buffer.concat([row("101100011"), row("101100011")]);
   assert.equal(setFuses(two), 2); assert.deepEqual(two, Buffer.concat([row("010001011"), row("010001011")])); assert.equal(FUSES.length, 5);
+  // Except on Windows, where an agent's end of the door is started that way. Shut there, no agent could get in at all.
+  const win = row("101100011"); setFuses(win, "win32"); assert.deepEqual(win, row("110001011")); for (const p of ["darwin", "linux"]) { const b = row("101100011"); setFuses(b, p); assert.deepEqual(b, row("010001011")); }
+  const c = command({ exe: "FileWall", app: null, bridge: "bridge.cjs", data: () => "data" }); assert.equal(!!c.env?.ELECTRON_RUN_AS_NODE, process.platform === "win32"); assert.equal(c.args.includes("--mcp"), process.platform !== "win32");
   assert.throws(() => setFuses(row("101100011", 2)), /new way/); assert.throws(() => setFuses(row("1011")), /no switch/); assert.throws(() => setFuses(row("r01100011")), /no switch/); assert.throws(() => setFuses(Buffer.from("nothing")), /no switches/);
   const script = readFileSync(new URL("../scripts/package.mjs", import.meta.url), "utf8"); assert.ok(script.indexOf("fuse(programOf(") > 0 && script.indexOf("fuse(programOf(") < script.indexOf('spawnSync("codesign"'), "before it is signed"); assert.doesNotMatch(script, /"Wall shows/);
 });

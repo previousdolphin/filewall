@@ -2,9 +2,10 @@
 // It remembers where each window hangs, notices what other programs change, and never overwrites work it
 // hasn't seen. It runs the same over a folder, a bucket or a server, in the desktop app and in a browser.
 import { Bundles, projectOf } from "./bundles.ts";
-import { type Disk, Changed, type Entry, idOf, randomId, sha256 } from "./disk.ts";
+import { type Disk, Changed, type Entry, type Note, idOf, randomId, sha256 } from "./disk.ts";
 import { arrange, isKey, isSpot, justBelow, Lattice, roomFor, shaped, toSpot } from "./lattice.ts";
 import { baseOf, cleanPath, copyPath, dirOf, extOf, isId, isPath, join, kindOf, staysIn } from "./paths.ts";
+import { deviceOf, depthFor, type DocLine, few, type GroupLine, GROUPS, inOrder, type Layout, lettersOf, nameOfPiece, pieceOf } from "./pieces.ts";
 import { dressed } from "./things.ts";
 import type { Doc, Group, GroupPatch, MetaPatch, Place as Spot, Version } from "./types.ts";
 import { worthKeeping } from "./versions.ts";
@@ -27,10 +28,12 @@ export type PlaceEvent =
   | { type: "notice"; text: string; tone?: "calm" | "warn" }
   | { type: "vanished"; ids: string[] }
   | { type: "looking"; found: number; done: boolean }
+  /** Something may be new in the drawer: other devices leave things there. */
+  | { type: "drawer" }
   /** Something a person did, which other devices should hear about. */
   | { type: "touched" };
 
-export interface Facts { id: string; name: string; tombs: Tomb[]; link: Link | null; heard: Record<string, string>; /** Something was moved here that the other devices haven't been told. */ untold?: boolean }
+export interface Facts { id: string; name: string; tombs: Tomb[]; link: Link | null; heard: Record<string, string>; /** Something was moved here that the other devices haven't been told. */ untold?: boolean; /** How finely this device's part of the index is cut. Missing if it has to be written again. */ depth?: number }
 /** Which cloud, how much of its news has been heard, and the news that couldn't be followed yet. */
 export interface Link { url: string; cursor: number; held?: Doc[] }
 /** Where a place keeps its memory between runs. */
@@ -110,11 +113,11 @@ export class Place {
   static async open(disk: Disk, o: PlaceOptions): Promise<Place> {
     const p = new Place(disk, o), was = await p.keeper.load();
     if (was) {
-      p.id = was.facts.id; p.name = was.facts.name; p.tombs = was.facts.tombs; p.link = was.facts.link; p.heard = was.facts.heard ?? {}; p.untold = !!was.facts.untold;
+      p.id = was.facts.id; p.name = was.facts.name; p.tombs = was.facts.tombs; p.link = was.facts.link; p.heard = was.facts.heard ?? {}; p.untold = !!was.facts.untold; p.depth = was.facts.depth;
       for (const g of was.groups) if (isId(g.id)) p.groups.set(g.id, soundGroup(g));
       for (const d of was.docs) p.add(soundRow(d));
     }
-    if (was) p.dirty.docs.clear(); else await p.fromBefore();
+    if (was) { p.dirty.docs.clear(); p.unshared.clear(); p.unsharedGroups = false; } else await p.fromBefore();
     if (o.wall) { p.id = o.wall.id; p.name = o.wall.name; await p.tag(); }
     if (!p.id) await p.identity();
     p.fresh = !was;
@@ -155,6 +158,16 @@ export class Place {
   on(fn: (e: PlaceEvent) => void): () => void { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; }
   emit(e: PlaceEvent): void { for (const fn of [...this.listeners]) fn(e); }
   live(): Row[] { return [...this.docs.values()]; }
+  /** The document of that name. `loose` doesn't mind capital letters, like most file systems. */
+  at(path: string, loose = false): Row | undefined {
+    const id = this.byPath.get(path);
+    if (id || !loose || !this.lower.has(path.toLowerCase())) return id ? this.docs.get(id) : undefined;
+    const low = path.toLowerCase();
+    for (const d of this.docs.values()) if (d.path.toLowerCase() === low) return d;
+    return undefined;
+  }
+  /** Whether there is such a folder. */
+  knows(dir: string): boolean { return this.below.has(dir); }
   /** It was here once, and what it was called is still known. */
   remembers(id: string): boolean { return this.names.has(id); }
 
@@ -172,7 +185,7 @@ export class Place {
     this.unwatch?.();
     for (const t of this.timers) clearTimeout(t);
     await this.tail;
-    if (this.sharing) await this.share().catch(() => {}); // a server that is away must not keep this device from remembering
+    if (this.sharing) { clearTimeout(this.sharing); if (this.untold || (this.depth !== undefined && this.unshared.size < 50)) await this.share().catch(() => {}); } // a server that is away must not keep this device from remembering
     try { for (let n = 0; ; n++) try { await this.flush(); break; } catch (e) { if (n > 2) throw e; await new Promise((ok) => setTimeout(ok, 200)); } }
     finally { this.shut = true; this.keeper.close?.(); }
   }
@@ -180,10 +193,10 @@ export class Place {
   // ── Rows ──────────────────────────────────────────────────────────────────
 
   /** Names of documents become names of folders in the drawer, and paths lead to files, so neither may lead out of here. */
-  add(d: Row): void { if (!isId(d.id) || !staysIn(d.path)) return; this.docs.set(d.id, d); this.index(d, 1); this.mark(d.id); }
+  add(d: Row): void { if (!isId(d.id) || !staysIn(d.path)) return; this.docs.set(d.id, d); this.index(d, 1); this.mark(d.id); this.stale(d.id); }
   /** Every change to a row goes through here, so the lookups stay right. */
-  set(d: Row, to: Partial<Row>): void { this.index(d, -1); Object.assign(d, to); this.index(d, 1); this.mark(d.id); }
-  private dropRow(d: Row): void { this.docs.delete(d.id); this.index(d, -1); this.dirty.docs.delete(d.id); this.dirty.gone.add(d.id); this.saveSoon(); }
+  set(d: Row, to: Partial<Row>): void { this.index(d, -1); Object.assign(d, to); this.index(d, 1); this.mark(d.id); if (to.path !== undefined || to.lt !== undefined || to.grp !== undefined) this.stale(d.id); }
+  private dropRow(d: Row): void { this.docs.delete(d.id); this.index(d, -1); this.dirty.docs.delete(d.id); this.dirty.gone.add(d.id); this.stale(d.id); this.saveSoon(); }
   private index(d: Row, by: 1 | -1): void {
     const low = d.path.toLowerCase(), dir = dirOf(d.path);
     count(this.lower, low, by);
@@ -192,9 +205,69 @@ export class Place {
     else { if (this.byPath.get(d.path) === d.id) this.byPath.delete(d.path); takeFrom(this.inDir, dir, d.id); takeFrom(this.inGrp, d.grp, d.id); }
   }
   private mark(id: string): void { this.dirty.docs.add(id); this.dirty.gone.delete(id); this.saveSoon(); }
-  setGroup(g: GroupRow): void { this.groups.set(g.id, g); this.dirty.groups.add(g.id); this.saveSoon(); }
+  setGroup(g: GroupRow): void { const was = this.groups.get(g.id); if (!was || was.x !== g.x || was.y !== g.y || was.lt !== g.lt || was.gone !== g.gone || was.name !== g.name) this.stale(null); this.groups.set(g.id, g); this.dirty.groups.add(g.id); this.saveSoon(); }
   private mates(grp: string): Row[] { return [...(this.inGrp.get(grp) ?? [])].map((id) => this.docs.get(id)!); }
-  private newId(path: string): string { let id = idOf(`${this.id}/${path}`); for (let n = 2; this.docs.has(id) || this.names.has(id); n++) id = idOf(`${this.id}/${path}/${n}`); return id; }
+  /**
+   * An id for a file that is new here. If another device knows the file already, it is the id it has there: earlier
+   * versions and suggestions are filed under it. An id another device uses for a different file is never taken.
+   */
+  private newId(path: string): string {
+    const told = this.claims.get(path)?.id;
+    if (told && !this.docs.has(told) && !this.names.has(told)) return told;
+    let id = idOf(`${this.id}/${path}`);
+    for (let n = 2; this.docs.has(id) || this.names.has(id) || (this.claimed.get(id) ?? path) !== path; n++) id = idOf(`${this.id}/${path}/${n}`);
+    return id;
+  }
+  /** What other devices call the files that aren't here yet, or that have another id here. */
+  private claims = new Map<string, { id: string; lt: number }>();
+  private claimed = new Map<string, string>();
+  /** The files that was read from, with their stamps. */
+  private heeded = new Map<string, string>();
+  /** Before new files get their ids. Costs one listing if nothing was written since the last time. */
+  private async heed(): Promise<void> {
+    for (const n of await this.disk.notes.list("layout").catch(() => [])) {
+      if ((deviceOf(n.name) === this.deviceId && !this.fresh) || !n.name.endsWith(".json") || this.heeded.get(n.name) === n.stamp) continue;
+      const s = await this.layoutIn(n);
+      if (s) this.claim(s);
+    }
+  }
+  private claim(s: Layout): void {
+    for (const [id, path, , , , , , , at] of s.docs) {
+      if (!isId(id) || !isPath(path) || !staysIn(path) || this.byPath.get(path) === id) continue;
+      const lt = inTime(at), was = this.claims.get(path);
+      if (was && (was.lt > lt || (was.lt === lt && was.id <= id))) continue;
+      // Two devices that know one document by different names: the later name is the one it has.
+      const other = this.claimed.get(id), o = other !== undefined && other !== path ? this.claims.get(other) : undefined;
+      if (o?.id === id) { if (o.lt > lt || (o.lt === lt && other! < path)) continue; this.claims.delete(other!); }
+      if (was) this.claimed.delete(was.id);
+      this.claims.set(path, { id, lt }); this.claimed.set(id, path);
+    }
+  }
+  /**
+   * A file that was renamed on another device while something new took its old name looks from here like one that was
+   * edited and one that is new. Once the other device says so, each gets the id it has there.
+   */
+  private async agree(ids: Set<string>): Promise<void> {
+    for (const [path, c] of [...this.claims]) {
+      const there = this.docs.get(this.byPath.get(path) ?? "");
+      if (!there) continue; // hasn't arrived yet
+      this.claims.delete(path); this.claimed.delete(c.id);
+      const here = this.docs.get(c.id);
+      // What somebody placed here, what the cloud knows by its id, and what has versions of its own keeps its id.
+      if (there === here || (c.lt ? there.lt > 0 : there.lt > 0 || c.id > there.id) || there.cloud || here?.cloud || (here ? here.lt >= c.lt : this.names.has(c.id)) || (await this.disk.notes.list(`versions/${there.id}`).catch(() => [])).length) continue;
+      const contents = ({ stamp, hash, size, mtime, key, away, by, at }: Row) => ({ stamp, hash, size, mtime, key, away, by, at }), was = here && { ...here };
+      this.dropRow(there);
+      this.led.set(there.id, c.id);
+      this.emit({ type: "rows", docs: [strip({ ...there, gone: true })], groups: [] });
+      if (!was) { this.add({ ...there, id: c.id }); ids.add(c.id); continue; }
+      this.set(here!, { path, ...contents(there) });
+      const id = this.newId(was.path);
+      this.add({ ...there, id, path: was.path, ...contents(was) });
+      ids.add(c.id).add(id);
+    }
+  }
+  /** Ids that turned out to be others. Somebody could be writing in one at that moment. */
+  private led = new Map<string, string>();
 
   // ── Noticing changes made by other programs ───────────────────────────────
 
@@ -272,6 +345,7 @@ export class Place {
     }
     if (this.full) fresh.length = Math.min(fresh.length, Math.max(0, this.most - this.docs.size));
     await this.reckon(fresh, [...new Set(missing)], changed);
+    this.layouts.clear();
   }
 
   /** Compares files as listed with the rows. */
@@ -291,6 +365,7 @@ export class Place {
   /** Works out what new and missing files mean, and tells everyone. */
   private async reckon(fresh: Entry[], missing: Row[], changed: Set<string>): Promise<void> {
     const at = Date.now(), gone = new Set(missing), added: Entry[] = [];
+    let told = false;
     if (missing.length && fresh.length) {
       const byKey = new Map<string, Row>(), byStamp = new Map<string, Row | null>(), bySize = new Map<number, Row[]>();
       for (const d of missing) { if (d.key) byKey.set(d.key, d); byStamp.set(d.stamp, byStamp.has(d.stamp) ? null : d); if (d.hash) (bySize.get(d.size) ?? bySize.set(d.size, []).get(d.size)!).push(d); }
@@ -302,10 +377,15 @@ export class Place {
         if (!d) { added.push(e); continue; }
         gone.delete(d); delete d.lost; this.held.delete(d.id);
         this.set(d, { path: e.path, mtime: e.mtime, size: e.size, key: e.key, away: e.away, lt: this.after(d), ...(d.stamp === e.stamp ? {} : { stamp: e.stamp, hash: "" }) });
-        changed.add(d.id);
+        changed.add(d.id); told = true;
       }
     } else for (const f of fresh) added.push(f); // one at a time: a call can't take a hundred thousand arguments
+    if (added.length) await this.heed();
     const groups = added.length ? this.hang(added, changed) : new Set<string>();
+    if (this.claims.size && added.length) await this.agree(changed);
+    if (told) this.shareSoon();
+    // A computer that opens this for the first time shows it as the others have it, from the start.
+    if (this.fresh && added.length) await this.listen();
 
     const overdue: Row[] = [];
     for (const d of gone) { if (!d.lost) { d.lost = at; changed.add(d.id); } else if (at - d.lost > GRACE && !this.held.has(d.id)) overdue.push(d); }
@@ -316,6 +396,7 @@ export class Place {
       this.emit({ type: "vanished", ids: overdue.map((d) => d.id) });
     } else for (const d of overdue) { this.forget(d); changed.add(d.id); }
     this.publish(changed, groups);
+    this.shareLater();
     if (changed.size) this.emit({ type: "touched" }); // other devices should hear about it, whoever did it
   }
   private after(d: Row): number { return this.now(Math.max(d.lt, d.cloud?.lt ?? 0)); }
@@ -414,7 +495,7 @@ export class Place {
   /** Saves over the file only if it still holds what the edit started from. Otherwise both are kept. */
   write(id: string, bytes: Uint8Array, base: string): Promise<Written> {
     return this.run(async () => {
-      const d = this.docs.get(id), hash = await sha256(bytes);
+      const d = this.docs.get(id) ?? this.docs.get(this.led.get(id) ?? ""), hash = await sha256(bytes);
       if (!d) {
         const made = await this.makeNow(this.names.get(id) ?? "Recovered.docx", bytes, null);
         return { id: made.id, stamp: made.stamp, copied: made.path };
@@ -439,6 +520,24 @@ export class Place {
           this.publish([id]);
           this.emit({ type: "touched" });
           return { id, stamp: e.stamp };
+        } catch (e) { if (!(e instanceof Changed) || n > 4) throw e; }
+      }
+    });
+  }
+  /**
+   * Reads a document, works out what it should be, and saves that, all in one go. If somebody saves in between, it
+   * starts again from what they wrote. `turn` answers null to leave the file alone.
+   */
+  change(id: string, turn: (bytes: Uint8Array, hash: string) => Uint8Array | null): Promise<{ before: string; after: string } | null> {
+    return this.run(async () => {
+      for (let n = 0; ; n++) {
+        const d = this.need(id), { bytes, entry } = await this.disk.read(d.path), before = await sha256(bytes), next = turn(bytes, before);
+        if (!next) return null;
+        try {
+          await this.keepVersion(d);
+          const e = await this.disk.write(d.path, next, entry.stamp), after = await sha256(next);
+          this.follow(d, e, after); this.publish([id]); this.emit({ type: "touched" });
+          return { before, after };
         } catch (e) { if (!(e instanceof Changed) || n > 4) throw e; }
       }
     });
@@ -480,7 +579,7 @@ export class Place {
     return this.run(async () => {
       const ids = new Set<string>(), gs = new Set<string>();
       for (const g of groups) { if (!isId(g.id)) continue; const was = this.groups.get(g.id); this.setGroup(soundGroup({ name: "", x: 0, y: 0, gone: false, ...was, ...g, lt: this.now(was?.lt) })); gs.add(g.id); }
-      for (const m of docs) {
+      for (const m of inTurn(docs, (id) => this.docs.get(id)?.path)) {
         const d = this.docs.get(m.id);
         if (!d) continue;
         const { path: to, shape: _, ...rest } = m;
@@ -578,8 +677,8 @@ export class Place {
 
   // ── Keeping other devices in step through the storage itself ──────────────
   //
-  // Each device writes down what a person moved, in a file only it writes to, and reads the others'. The
-  // latest change to each window wins. So a wall in Dropbox looks the same everywhere, with no server.
+  // Each device keeps an index of every document in files only it writes to (pieces.ts), and reads the others'.
+  // The latest change to each window wins. So a wall in Dropbox looks the same everywhere, with no server.
 
   /** If it doesn't get through, because another device is writing or the line is down, it is tried again until it does. */
   private shareSoon(wait = 2500, again = 500): void {
@@ -588,37 +687,91 @@ export class Place {
     if (this.sharing) clearTimeout(this.sharing);
     this.sharing = setTimeout(() => void this.share().catch(() => { if (!this.closed && !this.sharing) this.shareSoon(again * (1 + Math.random()), Math.min(again * 2, 60_000)); }), wait);
   }
-  /** Kept between runs, so that what couldn't be told before quitting is told the next time. */
+  /** For what nobody did: files that were found, or news from another device. It can wait, and it can fail. */
+  private shareLater(): void {
+    if (this.closed || this.sharing || !(this.unshared.size || this.unsharedGroups || this.depth === undefined)) return;
+    this.sharing = setTimeout(() => void this.share().catch(() => {}), QUIET);
+    (this.sharing as { unref?: () => void }).unref?.();
+  }
+  /** Something was moved here that the others don't know. Kept between runs, so that it is told the next time. */
   private untold = false;
+  /** What has changed since this device's part of the index was written. */
+  private unshared = new Set<string>();
+  private unsharedGroups = false;
+  /** How finely it is cut. Not known: all of it has to be written. */
+  private depth: number | undefined;
+  private stale(id: string | null): void {
+    if (!this.unshared.size && !this.unsharedGroups) this.dirty.facts = true;
+    if (id === null) this.unsharedGroups = true; else this.unshared.add(id);
+  }
   private async share(): Promise<void> {
     if (this.sharing) clearTimeout(this.sharing);
     this.sharing = null;
-    const docs = this.live().filter((d) => d.lt > 0), used = new Set(docs.map((d) => d.grp)), groups = [...this.groups.values()].filter((g) => g.lt > 0 || used.has(g.id));
-    await this.disk.notes.write(`layout/${this.deviceId}.json`, enc.encode(JSON.stringify({ format: 1, device: this.device, docs: docs.map((d) => [d.id, d.path, d.grp, d.col, d.ord, d.rows, +d.fit, +d.min, d.lt, d.shape ?? null]), groups: groups.map((g) => [g.id, g.name, g.x, g.y, g.lt, +g.gone, g.set ?? null, g.box ?? null]) })));
-    if (!this.sharing) { this.untold = false; this.factsChanged(); }
+    const depth = Math.max(depthFor(this.docs.size), this.depth ?? 0), all = depth !== this.depth, ids = this.unshared, gs = this.unsharedGroups;
+    this.unshared = new Set(); this.unsharedGroups = false;
+    const pieces = new Map<number, DocLine[]>();
+    for (const id of ids) pieces.set(pieceOf(id, depth), []);
+    if (all || (!depth && gs)) pieces.set(0, []);
+    for (const d of this.docs.values()) { const k = pieceOf(d.id, depth), at = pieces.get(k) ?? (all ? pieces.set(k, []).get(k)! : null); if (at) at.push([d.id, d.path, d.grp, d.col, d.ord, d.rows, +d.fit, +d.min, d.lt, d.shape ?? null]); }
+    const groups = (): GroupLine[] => [...this.groups.values()].filter((g) => g.lt > 0 || this.inGrp.has(g.id)).map((g) => [g.id, g.name, g.x, g.y, g.lt, +g.gone, g.set ?? null, g.box ?? null]);
+    const write = (piece: string, docs: DocLine[], gl: GroupLine[]) => this.disk.notes.write(`layout/${nameOfPiece(this.deviceId, piece)}`, enc.encode(JSON.stringify({ format: 1, device: this.device, docs, groups: gl })));
+    try {
+      if (depth && (all || gs)) await write(GROUPS, [], groups());
+      await few(pieces, ([k, docs]) => write(lettersOf(k, depth), docs, depth ? [] : groups()));
+      if (all) { const mine = new Set([...[...pieces.keys()].map((k) => lettersOf(k, depth)), ...(depth ? [GROUPS] : [])].map((k) => nameOfPiece(this.deviceId, k))); for (const n of await this.disk.notes.list("layout")) if (deviceOf(n.name) === this.deviceId && !mine.has(n.name)) await this.disk.notes.remove(`layout/${n.name}`); }
+      this.depth = depth;
+    } catch (e) { for (const id of ids) this.unshared.add(id); this.unsharedGroups ||= gs; throw e; }
+    if (!this.sharing) this.untold = false;
+    this.factsChanged();
   }
-  /** Takes over what was moved on other devices. */
+  /** What was read during this look, so that nothing is fetched twice. A very large index is, to spare the memory. */
+  private layouts = new Map<string, Layout>();
+  private async layoutIn(n: Note): Promise<Layout | null> {
+    const have = this.layouts.get(n.name + n.stamp), bytes = have ? null : await this.disk.notes.read(`layout/${n.name}`).catch(() => null);
+    if (have || !bytes) return have ?? null;
+    try { const s = JSON.parse(dec.decode(bytes)) as Layout; if (!Array.isArray(s.docs) || !Array.isArray(s.groups)) return null; if (this.layouts.size < 40) this.layouts.set(n.name + n.stamp, s); this.heeded.set(n.name, n.stamp); return s; } catch { return null; }
+  }
+  /** Takes over what was moved on other devices. The first time a storage is opened here, that is everything. */
   private async listen(): Promise<void> {
-    const ids = new Set<string>(), gs = new Set<string>();
-    const mine = this.fresh;
+    const ids = new Set<string>(), gs = new Set<string>(), given = new Set<string>(), mine = this.fresh;
     this.fresh = false;
-    for (const n of await this.disk.notes.list("layout").catch(() => [])) {
-      if ((n.name === `${this.deviceId}.json` && !mine) || !n.name.endsWith(".json") || this.heard[n.name] === n.stamp) continue;
-      const bytes = await this.disk.notes.read(`layout/${n.name}`).catch(() => null);
-      if (!bytes) continue;
+    const notes = (await this.disk.notes.list("layout").catch(() => [])).filter((n) => n.name.endsWith(".json")).sort((a, b) => inOrder(a.name, b.name)), offered = new Map<string, Map<string, GroupRow>>();
+    /** Among windows that nobody has moved, a new device takes the word of the first one that has them. */
+    const counts = (lt: number, was: number, id: string) => lt > was || (mine && !lt && !was && !given.has(id));
+    /** Groups that aren't here. They are hung only once a document needs them. */
+    const offer = (name: string, s: Layout) => { const to = offered.get(deviceOf(name)) ?? offered.set(deviceOf(name), new Map()).get(deviceOf(name))!; for (const [id, called, x, y, at, , set, box] of s.groups) if (isId(id) && isSpot(x) && isSpot(y)) to.set(id, { id, name: String(called ?? "").slice(0, 300), x, y, lt: inTime(at), gone: false, ...dressed({ set, box }) }); return to; };
+    for (const n of notes) {
+      if ((deviceOf(n.name) === this.deviceId && !mine) || this.heard[n.name] === n.stamp) continue;
+      const s = await this.layoutIn(n);
+      if (!s) continue; // half-written; the next look reads it again
       try {
-        const s = JSON.parse(dec.decode(bytes)) as { docs: [string, string, string, string, string, number, number, number, number, (string | null)?][]; groups: [string, string, number, number, number, number, (string | null)?, (string | null)?][] };
+        this.claim(s);
+        if (this.claims.size) await this.agree(ids);
         // Other people can write these files as well, so only what makes sense is taken over.
-        for (const [id, called, x, y, at, gone, set, box] of s.groups) { if (!isId(id) || !isSpot(x) || !isSpot(y)) continue; const lt = inTime(at), name = String(called ?? "").slice(0, 300), g = this.groups.get(id); if (!g || lt > g.lt) { this.setGroup({ ...g, id, name, x, y, lt, gone: !!gone, ...dressed({ set, box }) }); gs.add(id); } }
+        for (const [id, called, x, y, at, gone, set, box] of s.groups) { const g = isId(id) ? this.groups.get(id) : undefined; if (!g || !isSpot(x) || !isSpot(y)) continue; const lt = inTime(at); if (counts(lt, g.lt, id)) { this.setGroup({ ...g, name: String(called ?? "").slice(0, 300), x, y, lt, gone: !!gone && !this.inGrp.has(id), ...dressed({ set, box }) }); gs.add(id); given.add(id); } }
+        offer(n.name, s);
+        let known = false, late = false;
         for (const [id, path, grp, col, ord, rows, fit, min, at, shape] of s.docs) {
           if (!isKey(col) || !isKey(ord) || !isSpot(rows)) continue;
           const lt = inTime(at), d = this.docs.get(id) ?? this.docs.get(this.byPath.get(path) ?? "");
-          if (d && lt > d.lt && this.groups.has(grp)) { this.set(d, { grp, col, ord, rows, fit: !!fit, min: !!min, ...shaped({ shape }), lt }); ids.add(d.id); gs.add(grp); const g = this.groups.get(grp)!; if (g.gone) this.setGroup({ ...g, gone: false }); }
+          if (!d || !counts(lt, d.lt, d.id)) continue;
+          if (!this.groups.has(grp)) {
+            const from = offered.get(deviceOf(n.name))!, file = notes.find((q) => q.name === nameOfPiece(deviceOf(n.name), GROUPS));
+            if (!from.has(grp) && !known && file) { known = true; const q = await this.layoutIn(file); if (q) offer(file.name, q); }
+            const g = from.get(grp);
+            if (!g) { late = true; continue; } // the group is still on its way
+            this.setGroup(g);
+          }
+          this.set(d, { grp, col, ord, rows, fit: !!fit, min: !!min, ...shaped({ shape }), lt }); ids.add(d.id); gs.add(grp); given.add(d.id);
+          const g = this.groups.get(grp)!; if (g.gone) this.setGroup({ ...g, gone: false });
         }
-        this.heard[n.name] = n.stamp; this.dirty.facts = true;
-      } catch { /* half-written; the next look reads it again */ }
+        if (!late) { this.heard[n.name] = n.stamp; this.dirty.facts = true; }
+      } catch { /* not what it should be; the documents don't depend on it */ }
     }
+    this.layouts.clear();
     if (ids.size || gs.size) this.publish(ids, gs);
+    this.shareLater();
+    this.emit({ type: "drawer" });
   }
 
   // ── Memory ────────────────────────────────────────────────────────────────
@@ -657,7 +810,7 @@ export class Place {
     if (!docs.size && !gone.size && !groups.size && !facts) return;
     try {
       await this.keeper.save({
-        ...(facts ? { facts: { id: this.id, name: this.name, tombs: this.tombs, link: this.link, heard: this.heard, untold: this.untold } } : {}),
+        ...(facts ? { facts: { id: this.id, name: this.name, tombs: this.tombs, link: this.link, heard: this.heard, untold: this.untold, ...(this.depth === undefined || this.unshared.size || this.unsharedGroups ? {} : { depth: this.depth }) } } : {}),
         docs: [...docs].map((id) => this.docs.get(id)).filter((d) => d !== undefined), gone: [...gone], groups: [...groups].map((id) => this.groups.get(id)!),
       });
     } catch (e) {
@@ -671,6 +824,24 @@ export class Place {
   }
 }
 
+/** New names in an order that frees each name before it is needed. A ring of them has none, and those come last. */
+export function inTurn<M extends { id: string; path?: string }>(list: M[], pathOf: (id: string) => string | undefined): M[] {
+  const held = new Map<string, M>(), out: M[] = [], ring = new Set<M>(), done = new Set<M>();
+  for (const m of list) { const at = pathOf(m.id); if (m.path && at && m.path !== at) held.set(at.toLowerCase(), m); }
+  if (held.size < 2) return list;
+  for (const m of list) {
+    // Follows the names from one to the next, then does them from the far end back.
+    const row: M[] = [], met = new Set<M>();
+    let next: M | undefined = m;
+    while (next && !done.has(next) && !met.has(next)) { met.add(next); row.push(next); const q: M | undefined = next.path ? held.get(next.path.toLowerCase()) : undefined; next = q === next ? undefined : q; }
+    const rings = !!next && (met.has(next) || ring.has(next));
+    for (const q of row.reverse()) { done.add(q); if (rings) ring.add(q); else out.push(q); }
+  }
+  return [...out, ...ring];
+}
+
+/** How long an index waits that nobody is in a hurry for. */
+const QUIET = 20_000;
 const startSize = (path: string): Pick<Spot, "rows" | "fit" | "min"> => ({ rows: kindOf(path) === "card" ? 1 : kindOf(path) === "media" ? 2 : 4, fit: false, min: false });
 /** For a copy that hangs next to the original. */
 const alikeOf = (d: Row): Pick<Spot, "rows" | "fit" | "min" | "shape"> => ({ rows: d.rows, fit: d.fit, min: false, ...shaped(d) });

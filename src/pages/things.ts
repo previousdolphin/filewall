@@ -6,7 +6,7 @@ import { boxOf, fillIn, isThing, likeOf, partsOf, SETS, slotsFor, spineKind, spi
 import type { Doc } from "../../shared/types.ts";
 import { looks } from "../ui/look.ts";
 import type { Wall } from "../wall.ts";
-import { isPicture } from "./marks.ts";
+import { blobOf, isPicture } from "./marks.ts";
 import { keyOf, pictureOf } from "./shelf.ts";
 import type { Finish, Solid } from "./solid.ts";
 import { bitmap, pictureType } from "./thumbs.ts";
@@ -20,14 +20,14 @@ export const wantsFor = (thing: string, d: Doc, look: string, pages = 1): Wants 
 
 /** The picture for the front: the image itself, a frame of the film, or the first page. Null if the file has none. */
 async function coverFor(w: Wants, wall: Wall, large: boolean): Promise<ImageBitmap | null> {
-  if (w.look && !large) return createImageBitmap(await (await fetch(w.look)).blob());
+  if (w.look && !large) return createImageBitmap(await blobOf(w.look));
   const d = w.from;
   if (!d || d.away) return null;
   const kind = kindOf(d.path);
   if (kind === "image" && d.size < 60e6) return bitmap(new Blob([(await wall.store.read(d.id)).bytes as BlobPart], { type: pictureType(d.path) }));
   if (kind === "pdf") { const b = await pictureOf(keyOf(d), 0, !large, () => wall.store.read(d.id).then((r) => r.bytes), () => true); return b && createImageBitmap(b); }
   const look = w.look || (kind === "media" ? await wall.store.picture(d.id, true) : "");
-  return look ? createImageBitmap(await (await fetch(look)).blob()) : null;
+  return look ? createImageBitmap(await blobOf(look)) : null;
 }
 
 // ── One after the other ─────────────────────────────────────────────────────

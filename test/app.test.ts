@@ -1,12 +1,14 @@
 // Drives the real desktop app, and the web app when a cloud is running (npm run web in another window).
 // Run "npm run build:desktop" first.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { gunzipSync, inflateRawSync } from "node:zlib";
+import { idOf } from "../shared/disk.ts";
 import { _electron, type Browser, chromium, devices, type ElectronApplication, type Page } from "playwright-core";
 
 const HOME = new URL("..", import.meta.url).pathname, URL_ = process.env.WALL_URL ?? "http://127.0.0.1:5178", KEY = process.env.WALL_KEY ?? "local-test-key-000000000000";
@@ -86,6 +88,15 @@ test("a document that is only shown is read like anywhere else: the wheel scroll
   for (let i = 0; i < 30 && !/2 of 2/.test(await bar()); i++) { await p.mouse.wheel(0, 120); await wait(60); }
   const there = await at(); assert.match(await bar(), /2 of 2/); assert.equal(there.width, near.width, "it didn't zoom"); assert.ok(there.y > 0, "at the top of the next page");
   await p.keyboard.press("Escape"); await wait(1200); const back = await at(); assert.ok(Math.abs(back.x - home.x) < 1 && Math.abs(back.width - home.width) < 1); assert.match(await bar(), /By folder/);
+});
+
+test("what is typed over an open page never makes, moves or removes a file", async () => {
+  const files = () => readdirSync(root, { recursive: true }).map(String).filter((f) => !f.startsWith(".wall")).sort(), were = files();
+  await whole(p); await win(p, "How a harbour").click(); await wait(1300); await p.keyboard.type("banner mug"); await p.keyboard.press("Backspace"); await p.keyboard.press("Delete"); await wait(600);
+  assert.match(await p.locator(".bar").innerText(), /of 2/, "still the page that was open"); assert.deepEqual(files(), were);
+  await p.keyboard.press("Escape"); await wait(1200);
+  // Before its editor is there, too.
+  const s = await spot(p, "Chapter 7"); await p.mouse.click(s.x, s.y); await p.keyboard.type("n0n"); await p.waitForSelector(".sheet.shown", { timeout: 20_000 }); await leave(p); assert.deepEqual(files(), were); await whole(p);
 });
 
 test("leaving in the middle of a word loses nothing", async () => {
@@ -211,6 +222,26 @@ test("a wall can be brought down to another computer", { skip: !cloud && "no clo
     const o = await other.firstWindow(); listen(o, "second"); await other.evaluate(({ dialog }, dir) => { dialog.showOpenDialog = (async () => ({ canceled: false, filePaths: [dir] })) as typeof dialog.showOpenDialog; }, to);
     await o.locator("button", { hasText: "Bring one down" }).click(); await o.fill("input >> nth=0", URL_); await o.fill("input >> nth=1", KEY); await o.click("button.main"); await o.locator(".recent button", { hasText: "The Salt Ledger" }).first().click();
     await until("every file", () => existsSync(join(to, "Chapters")) && readdirSync(join(to, "Chapters")).filter((f) => f.endsWith(".docx")).length === readdirSync(join(root, "Chapters")).filter((f) => f.endsWith(".docx")).length, 40_000); await o.waitForSelector(".win"); await until("the same names", async () => JSON.stringify(await names(o)) === JSON.stringify(await names(p)), 20_000);
+  } finally { await other.close(); }
+});
+
+test("a suggestion from another computer waits in the bar, and the file changes only once it is accepted", async () => {
+  const sha = (b: Uint8Array | string) => createHash("sha256").update(b).digest("hex"), dir = join(box, "Shared"), at = join(dir, ".wall/proposals"), was = "# Plan\n\nThe boat leaves on Monday.\n\nBring salt.\n";
+  mkdirSync(at, { recursive: true }); writeFileSync(join(dir, "Plan.md"), was); writeFileSync(join(dir, "Old list.txt"), "one\ntwo\n");
+  const idIn = (file: string) => idOf(`${(JSON.parse(readFileSync(join(dir, ".wall/place.json"), "utf8")) as { id: string }).id}/${file}`); // as any computer names it
+  const drop = (say: string, ops: object[]) => { const b = JSON.stringify({ format: 1, by: "Claude Code", agent: true, device: "Laptop", at: Date.now() - 6e5, salt: say, say, ops }); writeFileSync(join(at, `${sha(b)}.json`), b); }, edit = (find: string, put: string) => ({ do: "edit", doc: idIn("Plan.md"), path: "Plan.md", base: sha(was), after: sha(was.replace(find, put)), edits: [[find, put, 1]] });
+  const other = await _electron.launch({ executablePath: exe, args: [...(process.platform === "linux" ? ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"] : []), HOME, dir], env: { ...process.env, WALL_DATA: join(box, "data4") } as Record<string, string> });
+  try {
+    const r = await other.firstWindow(), text = () => readFileSync(join(dir, "Plan.md"), "utf8"); listen(r, "suggestions"); await r.waitForSelector(".win"); assert.equal(await r.locator(".bar .waiting").count(), 0);
+    drop("edit Shared/Plan.md", [edit("Monday", "Tuesday")]); await until("the suggestion to show", () => r.locator(".bar .waiting").count());
+    drop("set aside Old list", [{ do: "move", doc: idIn("Old list.txt"), path: "Old list.txt", to: "Set aside/Old list.txt" }]); await until("both to show", async () => (await r.locator(".bar .waiting b").textContent()) === "2");
+    await r.locator(".bar .waiting").click(); const one = r.locator(".offer", { hasText: "Plan" }); await until("what would change", async () => /Monday[^]*Tuesday/.test((await one.locator(".diff").textContent()) ?? "")); assert.equal(text(), was);
+    if (process.env.SHOTS) { await r.locator(".offer", { hasText: "Old list" }).locator(".to").waitFor(); await wait(900); await r.screenshot({ path: join(process.env.SHOTS, "offers.png") }); }
+    writeFileSync(join(dir, "Plan.md"), was.replace("Bring salt", "Bring sugar")); await until("the change beside it to be seen", async () => /changed since/.test((await one.textContent()) ?? ""));
+    await one.getByRole("button", { name: "Accept" }).click(); await until("the file to change", () => text() === was.replace("Bring salt", "Bring sugar").replace("Monday", "Tuesday"));
+    await r.locator(".offer", { hasText: "Old list" }).getByRole("button", { name: "Turn down" }).click(); await until("the list to be empty", async () => !(await r.locator(".bar .waiting").count())); assert.ok(existsSync(join(dir, "Old list.txt")));
+    await r.locator(".notices button", { hasText: "Undo" }).first().click(); await until("the old text again", () => text() === was.replace("Bring salt", "Bring sugar"));
+    assert.deepEqual(readdirSync(at).map((f) => f.split("~")[1] ?? "").filter(Boolean).sort(), ["no", "undone", "yes"]);
   } finally { await other.close(); }
 });
 

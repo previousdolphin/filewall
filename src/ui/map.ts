@@ -7,7 +7,7 @@ import { TAB } from "../../shared/shape.ts";
 import { contrast } from "../../shared/theme.ts";
 import { SET_EDGE } from "../../shared/things.ts";
 import type { Doc } from "../../shared/types.ts";
-import { isPicture, sketch } from "../pages/marks.ts";
+import { blobOf, isPicture, sketch } from "../pages/marks.ts";
 import { bayOf, photo, photoNow, setOf, wantsFor } from "../pages/things.ts";
 import type { Wall } from "../wall.ts";
 import { looks } from "./look.ts";
@@ -238,7 +238,7 @@ export class FarView {
       if (this.decoding.has(job)) return;
       this.decoding.add(job);
       // The slot may have gone to someone else by the time the picture is ready.
-      fetch(look).then((r) => r.blob()).then((b) => createImageBitmap(b)).then((m) => { const f = Math.min(size.w / m.width, size.h / m.height); g.drawImage(m, s.x + (size.w - m.width * f) / 2, s.y, m.width * f, m.height * f); s.photo = { x: (size.w - m.width * f) / 2, w: m.width * f, h: m.height * f }; m.close(); this.soon(); }, () => {}).finally(() => this.decoding.delete(job));
+      blobOf(look).then((b) => createImageBitmap(b)).then((m) => { const f = Math.min(size.w / m.width, size.h / m.height); g.drawImage(m, s.x + (size.w - m.width * f) / 2, s.y, m.width * f, m.height * f); s.photo = { x: (size.w - m.width * f) / 2, w: m.width * f, h: m.height * f }; m.close(); this.soon(); }, () => {}).finally(() => this.decoding.delete(job));
       return;
     }
     // The strip with the title, and then the page.

@@ -177,7 +177,7 @@ export class LocalDisk implements Disk {
     const hit = (file: string | null) => {
       if (!file) { this.tell?.(null); return; }
       const parts = file.split(/[/\\]/).map((p) => p.normalize("NFC"));
-      if (!at && parts[0] === DRAWER ? parts[1] !== "layout" : parts.slice(0, -1).some((p) => folderIs(p) === "skip") || (!isSystem(dir) && isSystem(path.join(dir, file)))) return;
+      if (!at && parts[0] === DRAWER ? parts[1] !== "layout" && parts[1] !== "proposals" : parts.slice(0, -1).some((p) => folderIs(p) === "skip") || (!isSystem(dir) && isSystem(path.join(dir, file)))) return;
       this.tell?.([!at && parts[0] === DRAWER ? DRAWER : [...(at ? [at] : []), ...parts.slice(0, -1)].join("/")]);
     };
     const w = watch(dir, { recursive: true }, (_e, file) => hit(file === null ? null : String(file)));

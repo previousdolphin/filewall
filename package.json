@@ -45,7 +45,7 @@
     "cloud": "node scripts/cloud.mjs",
     "blood": "node scripts/blood.mjs",
     "check": "tsc --noEmit -p . && tsc --noEmit -p cloud",
-    "test": "node --test test/lattice.test.ts test/text.test.ts test/kinds.test.ts test/glimpse.test.ts test/hostile.test.ts test/shape.test.ts test/things.test.ts test/safety.test.ts test/agents.test.ts test/many.test.ts"
+    "test": "node --test test/lattice.test.ts test/text.test.ts test/kinds.test.ts test/glimpse.test.ts test/hostile.test.ts test/shape.test.ts test/things.test.ts test/safety.test.ts test/agents.test.ts test/proposals.test.ts test/index.test.ts test/many.test.ts"
   },
   "license": "Apache-2.0",
   "engines": {

@@ -20,9 +20,11 @@ export type StoreEvent =
   | { type: "notice"; text: string; tone?: "calm" | "warn" }
   | { type: "vanished"; part: string; ids: string[] }
   /** An agent wants something from the window. The answer goes back with the same number. */
-  | { type: "ask"; ask: number; what: "where" | "show" | "group" | "layout" | "shape" | "puzzle" | "look" | "allow" | "never mind"; by: string; data: unknown }
+  | { type: "ask"; ask: number; what: "where" | "show" | "group" | "layout" | "shape" | "puzzle" | "look" | "allow" | "save" | "never mind"; by: string; data: unknown }
   /** Who is connected, or what they may do, has changed. */
   | { type: "agents" }
+  /** What agents and people suggested, or what was said about it, has changed. */
+  | { type: "suggestions" }
   | { type: "did"; by: string; say: string; n: number; can: boolean }
   | { type: "command"; name: string };
 
