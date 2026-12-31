@@ -1,5 +1,6 @@
 // Bringing in storage people already have: folders, a bucket and a server, in the desktop app and on the web.
 // Needs "npm run build:desktop", and for the servers rclone, as described in place.test.ts.
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -10,7 +11,7 @@ import { _electron, type Browser, chromium, type ElectronApplication, type Page 
 import { S3Disk, s3From } from "../shared/s3.ts";
 import { DavDisk } from "../shared/webdav.ts";
 
-const HOME = new URL("..", import.meta.url).pathname, WEB = process.env.WALL_URL ?? "http://127.0.0.1:5178", KEY = process.env.WALL_KEY ?? "local-test-key-000000000000", S3 = process.env.WALL_S3 ?? "http://127.0.0.1:9101", DAV = process.env.WALL_DAV ?? "http://127.0.0.1:9102";
+const HOME = fileURLToPath(new URL("..", import.meta.url)), WEB = process.env.WALL_URL ?? "http://127.0.0.1:5178", KEY = process.env.WALL_KEY ?? "local-test-key-000000000000", S3 = process.env.WALL_S3 ?? "http://127.0.0.1:9101", DAV = process.env.WALL_DAV ?? "http://127.0.0.1:9102";
 const up = (url: string) => fetch(url).then(() => true, () => false), exe = createRequire(import.meta.url)("electron") as unknown as string, servers = (await up(S3)) && (await up(DAV)), cloud = await up(`${WEB}/api/session`);
 /** The keys a person would press on this computer. */
 const mac = process.platform === "darwin", KEYS = (k: string) => (mac ? `Meta+${({ Home: "ArrowUp", End: "ArrowDown" } as Record<string, string>)[k] ?? k}` : `Control+${k}`);

@@ -40,7 +40,7 @@ async function pair(files: Record<string, string>) {
   const b = await open(dirB, "Laptop", { id: a.id, name: a.name });
   const sb = lately(new Sync(b, URL_, KEY)); await sb.start(); assert.equal(sb.status.state, "ok", sb.status.error);
   const settle = async () => { for (let i = 0; i < 3; i++) { await a.scan(); await sa.go(); await b.scan(); await sb.go(); } };
-  const names = async (d: string) => (await fs.readdir(d, { recursive: true })).filter((n) => !n.startsWith(".wall") && n.includes(".")).sort();
+  const names = async (d: string) => (await fs.readdir(d, { recursive: true })).map((n) => n.replaceAll(path.sep, "/")).filter((n) => !n.startsWith(".wall") && n.includes(".")).sort();
   return { a, b, sa, sb, dirA, dirB, settle, names, stop: async () => { sa.stop(); sb.stop(); await a.close(); await b.close(); } };
 }
 const byPath = (f: Place, p: string) => { const d = f.live().find((q) => q.path === p); assert.ok(d, `${p} is on the wall`); return d; };

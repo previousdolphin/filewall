@@ -1,5 +1,6 @@
 // Drives the real desktop app, and the web app when a cloud is running (npm run web in another window).
 // Run "npm run build:desktop" first.
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -11,7 +12,7 @@ import { gunzipSync, inflateRawSync } from "node:zlib";
 import { idOf } from "../shared/disk.ts";
 import { _electron, type Browser, chromium, devices, type ElectronApplication, type Page } from "playwright-core";
 
-const HOME = new URL("..", import.meta.url).pathname, URL_ = process.env.WALL_URL ?? "http://127.0.0.1:5178", KEY = process.env.WALL_KEY ?? "local-test-key-000000000000";
+const HOME = fileURLToPath(new URL("..", import.meta.url)), URL_ = process.env.WALL_URL ?? "http://127.0.0.1:5178", KEY = process.env.WALL_KEY ?? "local-test-key-000000000000";
 const exe = createRequire(import.meta.url)("electron") as unknown as string, cloud = await fetch(`${URL_}/api/session`).then(() => true, () => false);
 /** The keys a person would press on this computer. */
 const mac = process.platform === "darwin", KEYS = (k: string) => (mac ? `Meta+${({ Home: "ArrowUp", End: "ArrowDown" } as Record<string, string>)[k] ?? k}` : `Control+${k}`);

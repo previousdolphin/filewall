@@ -460,7 +460,7 @@ test("a cloud that was put back from a backup catches up, and what was written s
   const backup = path.join(await folder("backup"), "wall.db"); db.prepare("VACUUM INTO ?").run(backup);
   // After the backup: one is edited in the app and one outside of it, and one is new.
   await A.p.write(id, bytes("first, and second"), (await A.p.read(id)).stamp); await put(a, { "Outside.txt": "written by another program", "New.txt": "n" }); await A.p.scan(); await A.s.go(); await B.s.go(); assert.equal(await text(b, "One.txt"), "first, and second");
-  c.room = await room(new DatabaseSync(backup));
+  const older = new DatabaseSync(backup); opened.push(older); c.room = await room(older);
   await A.s.go(); await B.s.go(); await A.s.go(); await B.s.go(); assert.deepEqual([A.s.status.state, B.s.status.state], ["ok", "ok"]);
   assert.equal(await text(a, "One.txt"), "first, and second"); assert.equal(await text(b, "One.txt"), "first, and second"); assert.deepEqual(names(A.p), names(B.p)); assert.ok(names(A.p).includes("New.txt")); assert.equal(names(A.p).filter((q) => q.startsWith("One")).length, 1, "its earlier version is no other document");
   // What another program wrote over left no earlier version here, so both are kept.

@@ -2,6 +2,7 @@
 //   rclone serve s3 <empty dir> --addr 127.0.0.1:9101 --auth-key test-id,test-secret
 //   rclone serve webdav <empty dir> --addr 127.0.0.1:9102 --user ann --pass secret
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -241,7 +242,7 @@ test("an unplugged drive empties nothing and says so once", async () => {
 });
 
 test("files that are still in someone's cloud are listed without being fetched", async () => {
-  const dir = await fs.mkdtemp(path.join(tmp, "away-")), d = new LocalDisk(dir), h = await fs.open(path.join(dir, "Far.docx"), "w"); await h.truncate(50_000); await h.close(); await d.write("Near.txt", bytes("x"), null);
+  const dir = await fs.mkdtemp(path.join(tmp, "away-")), d = new LocalDisk(dir), far = path.join(dir, "Far.docx"); await fs.writeFile(far, ""); if (process.platform === "win32") execFileSync("fsutil", ["sparse", "setflag", far]); /* A file with a length and nothing on the disk, as the drives leave it. */ await fs.truncate(far, 50_000); await d.write("Near.txt", bytes("x"), null);
   let reads = 0; const read = d.read.bind(d); d.read = async (q) => { reads++; return read(q); };
   const p = await Place.open(d, { device: "S", name: "B", watch: false }); await p.scan(); assert.equal(row(p, "Far.docx").away, true); assert.equal(row(p, "Near.txt").away, undefined); assert.equal(reads, 0);
   await p.read(row(p, "Far.docx").id); assert.equal(row(p, "Far.docx").away, undefined); await p.close();

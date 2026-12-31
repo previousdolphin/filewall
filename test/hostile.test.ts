@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { deflateRawSync, deflateSync, gunzipSync, inflateRawSync } from "node:zlib";
 import { Readers } from "../desktop/readers.ts";
@@ -135,7 +136,7 @@ test("how much has been read is always the sum of all documents, whatever happen
   await nap(100); const all = place.live().filter((d) => !d.away && !d.lost && d.size < 1e9); assert.deepEqual(s.count, [all.length, all.length]); assert.equal(place.distant, place.live().filter((d) => d.away).length); s.stop(); await place.close();
 });
 test("the thread that reads tells a file it can't get from one it can't make sense of", async () => {
-  const r = new Readers(new URL("../desktop/reader.ts", import.meta.url).pathname), file = join(box, "torn.docx"); writeFileSync(file, "this is no document");
+  const r = new Readers(fileURLToPath(new URL("../desktop/reader.ts", import.meta.url))), file = join(box, "torn.docx"); writeFileSync(file, "this is no document");
   assert.equal(await r.read({ path: "gone.md", file: join(box, "gone.md") }), undefined); assert.equal(await r.read({ path: "torn.docx", file }), null); r.stop();
 });
 test("a file that wants all the memory only loses its thread", async () => {

@@ -1,4 +1,5 @@
 // Previews made by the computer. One that never comes must not hold up the others, or the app.
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
@@ -17,7 +18,7 @@ test("a kind that never answers is given up on, and other failures aren't held a
   asked = 0; for (let i = 0; i < 4; i++) assert.equal(await glimpse(`/x/${i}.mov`, 480, async () => { asked++; throw new Error("broken file"); }), null); assert.equal(asked, 4);
 });
 test("the Mac's own Quick Look draws a Word file", { skip: process.platform !== "darwin" && "only on a Mac" }, async () => {
-  const png = await glimpse(new URL("../sample/Outline.docx", import.meta.url).pathname, 480); assert.ok(png); assert.equal(png.subarray(1, 4).toString(), "PNG");
+  const png = await glimpse(fileURLToPath(new URL("../sample/Outline.docx", import.meta.url)), 480); assert.ok(png); assert.equal(png.subarray(1, 4).toString(), "PNG");
 });
 test("a preview that hangs doesn't outlive FileWall", { skip: process.platform === "win32" && "there is no sleep to try it with" }, () => {
   const from = new URL("../desktop/glimpse.ts", import.meta.url).href, long = `99.${process.pid}`;
